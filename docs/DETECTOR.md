@@ -1,0 +1,57 @@
+# Detector internals
+
+The detector in [src/lib.rs](../src/lib.rs) supports the 587 codes in the
+Tag36h11 family. Its reference is the legacy AprilTags C++
+`TagDetector::extractTags(gray)` path.
+
+## From grayscale pixels to tag IDs
+
+1. Normalize grayscale bytes and smooth the image with a separable Gaussian filter.
+2. Compute gradient magnitudes and directions, then cluster neighboring edge
+   pixels with union-find.
+3. Fit weighted line segments to the clusters. Use the spatial grid to find
+   neighboring segments and search for closed loops of four edges.
+4. Sample the original grayscale image using bilinear interpolation of the
+   candidate corners. Fit local black and white intensity models to threshold
+   the sampled bits, then compare the code and its rotations against Tag36h11.
+   For accepted codes, solve the homography to orient the reported corners.
+5. Resolve overlapping detections and return results sorted by tag ID.
+
+The port mirrors selected C++ numeric details, including where operations use
+single-precision products, wider accumulators, and fused multiply-add.
+Component order can also affect candidate processing and overlap resolution.
+Changes to these details should be checked against the legacy implementation
+using the same input frames.
+
+## What the performance changes save
+
+| Stage | Previous implementation | Current implementation |
+| --- | --- | --- |
+| Gradient direction | Evaluated `atan2` for every interior pixel. | Computes magnitude as before and evaluates `atan2` only when the pixel reaches the edge threshold. Flat and weak-gradient regions skip the angle calculation. |
+| Edge ordering | Collected edges in one vector and stably sorted the whole vector by cost before union-find. | Appends each edge directly to one of 101 integer-cost buckets, then merges from low to high cost. Edges tied on cost still follow pixel scan order. The ordering pass visits the buckets and their entries once. |
+| Cluster collection | Looked up a `BTreeMap` entry for each retained pixel and grew a separate point vector per cluster. | Uses the union-find root as an array index and its member count to reserve a range in a reusable contiguous point buffer. Only cluster ranges are sorted by root before fitting, and each cluster keeps its original pixel order. The root index array uses one `usize` per image pixel. |
+| Tag decoding | Rotated the observed bit pattern inside the loop over all 587 reference codes. | Computes the three rotated forms once per candidate, then reuses the four orientations across all codes. The decoder still compares every code and orientation in the same order and keeps the first match at the lowest Hamming distance. |
+| Corner orientation | Solved a 9×9 Jacobi eigenproblem when creating each candidate quad. | Accumulates the corner correspondences when creating the quad and solves the eigenproblem only after the candidate passes decoding. Sampling uses bilinear corner interpolation and does not need the solve. |
+
+The savings depend on the frame. Gradient work depends on how many pixels reach
+the edge threshold, and deferred homography work depends on how many candidate
+quads fail decoding. These are reductions in operations and allocations derived
+from the implementation. The repository's regression tests do not measure a
+before-and-after latency or throughput gain.
+
+## Camera frame handling
+
+`GrayImageView` borrows the camera buffer and reads the visible bytes of each
+row directly into the detector's floating-point image. This avoids an
+intermediate packed grayscale copy for padded frames. Reuse one detector
+instance across frames to retain scratch capacity for images, edges, clusters,
+and candidate geometry.
+
+## Regression coverage
+
+The integration suite checks IDs for all 587 Tag36h11 reference images, exercises
+a tag mosaic, and checks that a blank image produces zero detections. The
+stride test compares the full detection tuples for packed input and two padded
+layouts, and checks invalid dimensions, stride, and buffer length. This suite
+covers the Rust detector on its fixtures. Cross-implementation parity and
+throughput measurements require their own input sets and measurements.

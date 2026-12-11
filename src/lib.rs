@@ -731,20 +731,9 @@ impl FloatImage {
         }
     }
 
-    fn copy_from(&mut self, other: &Self) {
-        self.width = other.width;
-        self.height = other.height;
-        self.data.resize(other.data.len(), 0.0);
-        self.data.copy_from_slice(&other.data);
-    }
-
     #[inline]
     fn get(&self, x: usize, y: usize) -> f32 {
         self.data[y * self.width + x]
-    }
-    #[inline]
-    fn set(&mut self, x: usize, y: usize, v: f32) {
-        self.data[y * self.width + x] = v;
     }
     #[inline]
     fn width(&self) -> usize {
@@ -754,55 +743,20 @@ impl FloatImage {
     fn height(&self) -> usize {
         self.height
     }
-
-    /// 1D separable Gaussian convolution (centered, same-size output).
-    fn filter_factored_centered(&mut self, h: &[f32], v: &[f32], tmp: &mut Vec<f32>) {
-        // Match C++ Gaussian::convolveSymmetricCentered exactly:
-        // C++ accumulates (float * float) -> float, then promotes to double accumulator.
-        // So each product a[i]*f[j] is computed in f32, then added to f64 acc.
-        // C++ loop: j=0 → a[i+sz/2], j=1 → a[i+sz/2-1], ..., j=sz-1 → a[i-sz/2]
-        // (where output index = i - sz/2; j=0 is the rightmost neighbor)
-        // Reversing k (sz-1..=0) maps: k=sz-1 → sx=x+sz/2, k=0 → sx=x-sz/2, matching C++ j=0..sz-1 order.
-        let w = self.width;
-        let hh = self.height;
-        let hsz_h = h.len() / 2;
-        let hsz_v = v.len() / 2;
-        tmp.resize(w * hh, 0.0);
-        // horizontal pass
-        for y in 0..hh {
-            let row_off = y * w;
-            for x in 0..w {
-                let mut acc = 0.0f64;
-                for k in (0..h.len()).rev() {
-                    let sx = ((x as isize) + (k as isize) - (hsz_h as isize))
-                        .clamp(0, w as isize - 1) as usize;
-                    // C++: float * float → float, then widen to double
-                    acc += (self.data[row_off + sx] * h[k]) as f64;
-                }
-                tmp[row_off + x] = acc as f32;
-            }
-        }
-        // vertical pass
-        for y in 0..hh {
-            let row_off = y * w;
-            for x in 0..w {
-                let mut acc = 0.0f64;
-                for k in (0..v.len()).rev() {
-                    let sy = ((y as isize) + (k as isize) - (hsz_v as isize))
-                        .clamp(0, hh as isize - 1) as usize;
-                    // C++: float * float → float, then widen to double
-                    acc += (tmp[sy * w + x] * v[k]) as f64;
-                }
-                self.data[row_off + x] = acc as f32;
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
-// Gaussian filter kernel
+// Gaussian filter kernel & 3-tap separable convolution
 // ---------------------------------------------------------------------------
 
+/// Exact coefficients of `make_gaussian(0.8, 3)` (verified bit-exact in unit tests).
+const SEG_GAUSSIAN_KERNEL_3: [f32; 3] = [
+    f32::from_bits(0x3e74_bae9),
+    f32::from_bits(0x3f05_a28b),
+    f32::from_bits(0x3e74_bae9),
+];
+
+#[cfg(test)]
 fn make_gaussian(sigma: f32, sz: usize) -> Vec<f32> {
     // Match C++ Gaussian::makeGaussianFilter exactly:
     // double inv_variance = 1./(2*sigma*sigma) — sigma is float, 2*sigma*sigma is float,
@@ -823,10 +777,343 @@ fn make_gaussian(sigma: f32, sz: usize) -> Vec<f32> {
     k
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn load4_f32(a: [f32; 4]) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::*;
+    let v = vdupq_n_f32(a[0]);
+    let v = vsetq_lane_f32::<1>(a[1], v);
+    let v = vsetq_lane_f32::<2>(a[2], v);
+    vsetq_lane_f32::<3>(a[3], v)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn store4_f32(v: core::arch::aarch64::float32x4_t) -> [f32; 4] {
+    use core::arch::aarch64::*;
+    [
+        vgetq_lane_f32::<0>(v),
+        vgetq_lane_f32::<1>(v),
+        vgetq_lane_f32::<2>(v),
+        vgetq_lane_f32::<3>(v),
+    ]
+}
+
+/// Scalar interior 3-tap horizontal Gaussian convolution (`x in 1..w-1`).
+///
+/// Mirrors C++ `Gaussian::convolveSymmetricCentered` exactly:
+/// computes `(f32 * f32)` in single precision, then widens and sums in `f64`
+/// in `k = 2, 1, 0` order (`r * h2 + c * h1 + l * h0`).
+#[inline]
+fn convolve_horiz_3_interior_scalar(src_row: &[f32], dst_interior: &mut [f32], k: [f32; 3]) {
+    let [h0, h1, h2] = k;
+    for (out, &[l, c, r]) in dst_interior.iter_mut().zip(src_row.array_windows::<3>()) {
+        let mut acc = 0.0f64;
+        acc += (r * h2) as f64;
+        acc += (c * h1) as f64;
+        acc += (l * h0) as f64;
+        *out = acc as f32;
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn convolve_horiz_3_neon(src: &[f32], tmp: &mut [f32], w: usize, hh: usize, k: [f32; 3]) {
+    use core::arch::aarch64::*;
+    let [h0, h1, h2] = k;
+    let vh0 = vdupq_n_f32(h0);
+    let vh1 = vdupq_n_f32(h1);
+    let vh2 = vdupq_n_f32(h2);
+
+    for y in 0..hh {
+        let row_off = y * w;
+        let src_row = &src[row_off..row_off + w];
+        let dst_row = &mut tmp[row_off..row_off + w];
+
+        // x = 0 (left clamped boundary, k = 2, 1, 0)
+        let mut acc_l = 0.0f64;
+        acc_l += (src_row[1] * h2) as f64;
+        acc_l += (src_row[0] * h1) as f64;
+        acc_l += (src_row[0] * h0) as f64;
+        dst_row[0] = acc_l as f32;
+
+        // Interior x in 1..w-1 (4-lane NEON, exact f32*f32 -> f64 order k = 2, 1, 0)
+        let dst_interior = &mut dst_row[1..w - 1];
+        let (dst_chunks, dst_rem) = dst_interior.as_chunks_mut::<4>();
+        for (chunk_idx, out_chunk) in dst_chunks.iter_mut().enumerate() {
+            let i = chunk_idx * 4;
+            let Some(&[s0, s1, s2, s3, s4, s5]) =
+                src_row.get(i..i + 6).and_then(|s| s.as_array::<6>())
+            else {
+                break;
+            };
+            let v_r = load4_f32([s2, s3, s4, s5]);
+            let v_c = load4_f32([s1, s2, s3, s4]);
+            let v_l = load4_f32([s0, s1, s2, s3]);
+            let p2 = vmulq_f32(v_r, vh2);
+            let p1 = vmulq_f32(v_c, vh1);
+            let p0 = vmulq_f32(v_l, vh0);
+
+            let lo = vaddq_f64(
+                vaddq_f64(
+                    vcvt_f64_f32(vget_low_f32(p2)),
+                    vcvt_f64_f32(vget_low_f32(p1)),
+                ),
+                vcvt_f64_f32(vget_low_f32(p0)),
+            );
+            let hi = vaddq_f64(
+                vaddq_f64(vcvt_high_f64_f32(p2), vcvt_high_f64_f32(p1)),
+                vcvt_high_f64_f32(p0),
+            );
+            let out = vcvt_high_f32_f64(vcvt_f32_f64(lo), hi);
+            *out_chunk = store4_f32(out);
+        }
+        if !dst_rem.is_empty() {
+            let tail = dst_chunks.len() * 4;
+            convolve_horiz_3_interior_scalar(&src_row[tail..], dst_rem, k);
+        }
+
+        // x = w - 1 (right clamped boundary, k = 2, 1, 0)
+        let mut acc_r = 0.0f64;
+        acc_r += (src_row[w - 1] * h2) as f64;
+        acc_r += (src_row[w - 1] * h1) as f64;
+        acc_r += (src_row[w - 2] * h0) as f64;
+        dst_row[w - 1] = acc_r as f32;
+    }
+}
+
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon", not(test)),
+    allow(dead_code)
+)]
+fn convolve_horiz_3_scalar(src: &[f32], tmp: &mut [f32], w: usize, hh: usize, k: [f32; 3]) {
+    let [h0, h1, h2] = k;
+    for y in 0..hh {
+        let row_off = y * w;
+        let src_row = &src[row_off..row_off + w];
+        let dst_row = &mut tmp[row_off..row_off + w];
+
+        let mut acc_l = 0.0f64;
+        acc_l += (src_row[1] * h2) as f64;
+        acc_l += (src_row[0] * h1) as f64;
+        acc_l += (src_row[0] * h0) as f64;
+        dst_row[0] = acc_l as f32;
+
+        convolve_horiz_3_interior_scalar(src_row, &mut dst_row[1..w - 1], k);
+
+        let mut acc_r = 0.0f64;
+        acc_r += (src_row[w - 1] * h2) as f64;
+        acc_r += (src_row[w - 1] * h1) as f64;
+        acc_r += (src_row[w - 2] * h0) as f64;
+        dst_row[w - 1] = acc_r as f32;
+    }
+}
+
+/// 1D separable 3-tap Gaussian convolution (`src -> dst`, centered, same-size output).
+fn filter_gaussian_3x3(src: &FloatImage, dst: &mut FloatImage, k: [f32; 3], tmp: &mut Vec<f32>) {
+    let w = src.width;
+    let hh = src.height;
+    dst.resize(w, hh);
+    if w == 0 || hh == 0 {
+        return;
+    }
+    tmp.resize(w * hh, 0.0);
+
+    // Horizontal pass: src.data -> tmp
+    if w < 3 {
+        for y in 0..hh {
+            let row_off = y * w;
+            for x in 0..w {
+                let mut acc = 0.0f64;
+                for (ki, &kv) in k.iter().enumerate().rev() {
+                    let sx = ((x as isize) + (ki as isize) - 1).clamp(0, w as isize - 1) as usize;
+                    acc += (src.data[row_off + sx] * kv) as f64;
+                }
+                tmp[row_off + x] = acc as f32;
+            }
+        }
+    } else {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            // SAFETY: `cfg(all(target_arch = "aarch64", target_feature = "neon"))` statically
+            // guarantees NEON is enabled for this compilation target.
+            unsafe { convolve_horiz_3_neon(&src.data, tmp, w, hh, k) };
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            convolve_horiz_3_scalar(&src.data, tmp, w, hh, k);
+        }
+    }
+
+    // Vertical pass: tmp -> dst.data (hoisted row slices allow auto-vectorization)
+    let [v0, v1, v2] = k;
+    for y in 0..hh {
+        let sy0 = y.saturating_sub(1) * w;
+        let sy1 = y * w;
+        let sy2 = (y + 1).min(hh - 1) * w;
+        let row0 = &tmp[sy0..sy0 + w];
+        let row1 = &tmp[sy1..sy1 + w];
+        let row2 = &tmp[sy2..sy2 + w];
+        let out_row = &mut dst.data[sy1..sy1 + w];
+        for x in 0..w {
+            let mut acc = 0.0f64;
+            acc += (row2[x] * v2) as f64;
+            acc += (row1[x] * v1) as f64;
+            acc += (row0[x] * v0) as f64;
+            out_row[x] = acc as f32;
+        }
+    }
+}
+
+/// Scalar gradient pass for interior pixels (`x in 1..w-1, y in 1..h-1`).
+#[inline]
+fn compute_gradient_row_scalar(
+    row_prev: &[f32],
+    row_curr: &[f32],
+    row_next: &[f32],
+    mag_out: &mut [f32],
+    theta_out: &mut [f32],
+) {
+    for (i, (mag_dst, theta_dst)) in mag_out.iter_mut().zip(theta_out.iter_mut()).enumerate() {
+        let x = i + 1;
+        let ix = row_curr[x + 1] - row_curr[x - 1];
+        let iy = row_next[x] - row_prev[x];
+        let mag = ix.mul_add(ix, iy * iy);
+        if mag >= Edge::MIN_MAG {
+            *theta_dst = iy.atan2(ix);
+        }
+        *mag_dst = mag;
+    }
+}
+
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon", not(test)),
+    allow(dead_code)
+)]
+fn compute_gradient_scalar(
+    seg: &[f32],
+    w: usize,
+    h: usize,
+    mag_buf: &mut [f32],
+    theta_buf: &mut [f32],
+) {
+    if w < 3 || h < 3 {
+        return;
+    }
+    for y in 1..h - 1 {
+        let row_prev = &seg[(y - 1) * w..y * w];
+        let row_curr = &seg[y * w..(y + 1) * w];
+        let row_next = &seg[(y + 1) * w..(y + 2) * w];
+        let mag_out = &mut mag_buf[y * w + 1..y * w + w - 1];
+        let theta_out = &mut theta_buf[y * w + 1..y * w + w - 1];
+        compute_gradient_row_scalar(row_prev, row_curr, row_next, mag_out, theta_out);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn compute_gradient_neon(
+    seg: &[f32],
+    w: usize,
+    h: usize,
+    mag_buf: &mut [f32],
+    theta_buf: &mut [f32],
+) {
+    use core::arch::aarch64::*;
+    if w < 3 || h < 3 {
+        return;
+    }
+    let min_mag_v = vdupq_n_f32(Edge::MIN_MAG);
+
+    for y in 1..h - 1 {
+        let row_prev = &seg[(y - 1) * w..y * w];
+        let row_curr = &seg[y * w..(y + 1) * w];
+        let row_next = &seg[(y + 1) * w..(y + 2) * w];
+        let mag_out = &mut mag_buf[y * w + 1..y * w + w - 1];
+        let theta_out = &mut theta_buf[y * w + 1..y * w + w - 1];
+
+        let (mag_chunks, mag_rem) = mag_out.as_chunks_mut::<4>();
+        let (theta_chunks, theta_rem) = theta_out.as_chunks_mut::<4>();
+
+        for (chunk_idx, (mag_c, theta_c)) in
+            mag_chunks.iter_mut().zip(theta_chunks.iter_mut()).enumerate()
+        {
+            let i = chunk_idx * 4;
+            let Some(&[c0, c1, c2, c3, c4, c5]) =
+                row_curr.get(i..i + 6).and_then(|s| s.as_array::<6>())
+            else {
+                break;
+            };
+            let Some(&[p0, p1, p2, p3]) =
+                row_prev.get(i + 1..i + 5).and_then(|s| s.as_array::<4>())
+            else {
+                break;
+            };
+            let Some(&[n0, n1, n2, n3]) =
+                row_next.get(i + 1..i + 5).and_then(|s| s.as_array::<4>())
+            else {
+                break;
+            };
+
+            let ix = vsubq_f32(load4_f32([c2, c3, c4, c5]), load4_f32([c0, c1, c2, c3]));
+            let iy = vsubq_f32(load4_f32([n0, n1, n2, n3]), load4_f32([p0, p1, p2, p3]));
+            // Exact match to scalar `ix.mul_add(ix, iy * iy)`
+            let mag = vfmaq_f32(vmulq_f32(iy, iy), ix, ix);
+            *mag_c = store4_f32(mag);
+
+            let mask = vcgeq_f32(mag, min_mag_v);
+            if vmaxvq_u32(mask) != 0 {
+                let ix_arr = store4_f32(ix);
+                let iy_arr = store4_f32(iy);
+                for lane in 0..4 {
+                    if mag_c[lane] >= Edge::MIN_MAG {
+                        theta_c[lane] = iy_arr[lane].atan2(ix_arr[lane]);
+                    }
+                }
+            }
+        }
+
+        if !mag_rem.is_empty() {
+            let tail = mag_chunks.len() * 4;
+            compute_gradient_row_scalar(
+                &row_prev[tail..],
+                &row_curr[tail..],
+                &row_next[tail..],
+                mag_rem,
+                theta_rem,
+            );
+        }
+    }
+}
+
+#[inline]
+fn compute_gradient(
+    seg: &FloatImage,
+    fim_mag: &mut FloatImage,
+    fim_theta: &mut FloatImage,
+) {
+    let w = seg.width();
+    let h = seg.height();
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `cfg(all(target_arch = "aarch64", target_feature = "neon"))` statically
+        // guarantees NEON is enabled for this compilation target.
+        unsafe { compute_gradient_neon(&seg.data, w, h, &mut fim_mag.data, &mut fim_theta.data) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        compute_gradient_scalar(&seg.data, w, h, &mut fim_mag.data, &mut fim_theta.data);
+    }
+}
+
 /// 并查集，用于边缘像素聚类
 struct UnionFindSimple {
-    parent: Vec<usize>,
-    size: Vec<usize>,
+    parent: Vec<u32>,
+    size: Vec<u32>,
 }
 
 impl UnionFindSimple {
@@ -841,40 +1128,42 @@ impl UnionFindSimple {
 
     fn reset(&mut self, n: usize) {
         self.parent.clear();
-        self.parent.extend(0..n);
+        self.parent.extend(0..n as u32);
         self.size.clear();
         self.size.resize(n, 1);
     }
 
-    fn get_representative(&mut self, mut a: usize) -> usize {
-        while self.parent[a] != a {
-            self.parent[a] = self.parent[self.parent[a]];
-            a = self.parent[a];
+    fn get_representative(&mut self, mut a: u32) -> u32 {
+        while self.parent[a as usize] != a {
+            let p = self.parent[a as usize];
+            let gp = self.parent[p as usize];
+            self.parent[a as usize] = gp;
+            a = gp;
         }
         a
     }
 
-    fn get_set_size(&self, a: usize) -> usize {
-        self.size[a]
+    fn get_set_size(&self, a: u32) -> u32 {
+        self.size[a as usize]
     }
 
-    fn connect_nodes(&mut self, a: usize, b: usize) -> usize {
+    fn connect_nodes(&mut self, a: u32, b: u32) -> u32 {
         let ra = self.get_representative(a);
         let rb = self.get_representative(b);
         if ra == rb {
             return ra;
         }
-        let sa = self.size[ra];
-        let sb = self.size[rb];
+        let sa = self.size[ra as usize];
+        let sb = self.size[rb as usize];
         if sa > sb {
             // a is larger — b joins a, return a (matches C++ asz > bsz branch)
-            self.parent[rb] = ra;
-            self.size[ra] += sb;
+            self.parent[rb as usize] = ra;
+            self.size[ra as usize] += sb;
             ra
         } else {
             // b is larger or equal — a joins b, return b (matches C++ else branch)
-            self.parent[ra] = rb;
-            self.size[rb] += sa;
+            self.parent[ra as usize] = rb;
+            self.size[rb as usize] += sa;
             rb
         }
     }
@@ -885,8 +1174,8 @@ impl UnionFindSimple {
 // ---------------------------------------------------------------------------
 
 struct Edge {
-    pixel_idx_a: usize,
-    pixel_idx_b: usize,
+    pixel_idx_a: u32,
+    pixel_idx_b: u32,
 }
 
 impl Edge {
@@ -916,8 +1205,8 @@ impl Edge {
         buckets: &mut [Vec<Edge>; Edge::WEIGHT_SCALE + 1],
     ) {
         let w = theta.width();
-        let this = y * w + x;
-        let mut add = |cost: Option<usize>, a, b| {
+        let this = (y * w + x) as u32;
+        let mut add = |cost: Option<usize>, a: u32, b: u32| {
             if let Some(c) = cost {
                 buckets[c].push(Edge {
                     pixel_idx_a: a,
@@ -928,23 +1217,23 @@ impl Edge {
         add(
             Self::edge_cost(theta0, theta.get(x + 1, y), mag.get(x + 1, y)),
             this,
-            y * w + x + 1,
+            (y * w + x + 1) as u32,
         );
         add(
             Self::edge_cost(theta0, theta.get(x, y + 1), mag.get(x, y + 1)),
             this,
-            (y + 1) * w + x,
+            ((y + 1) * w + x) as u32,
         );
         add(
             Self::edge_cost(theta0, theta.get(x + 1, y + 1), mag.get(x + 1, y + 1)),
             this,
-            (y + 1) * w + x + 1,
+            ((y + 1) * w + x + 1) as u32,
         );
         if x > 0 {
             add(
                 Self::edge_cost(theta0, theta.get(x - 1, y + 1), mag.get(x - 1, y + 1)),
                 this,
-                (y + 1) * w + x - 1,
+                ((y + 1) * w + x - 1) as u32,
             );
         }
     }
@@ -966,10 +1255,12 @@ impl Edge {
             }
             let sza = uf.get_set_size(ida);
             let szb = uf.get_set_size(idb);
-            let tmina = tmin[ida];
-            let tmaxa = tmax[ida];
-            let tminb = tmin[idb];
-            let tmaxb = tmax[idb];
+            let ia = ida as usize;
+            let ib = idb as usize;
+            let tmina = tmin[ia];
+            let tmaxa = tmax[ia];
+            let tminb = tmin[ib];
+            let tmaxb = tmax[ib];
             // Two-argument mod2pi: ref + mod2pi(v - ref), then subtract b_center
             // matches C++: bshift = MathUtil::mod2pi(a_center, b_center) - b_center
             let a_center = (tmina + tmaxa) / 2.0;
@@ -980,17 +1271,17 @@ impl Edge {
             if tmaxab - tminab > two_pi {
                 tmaxab = tminab + two_pi;
             }
-            let mminab = mmin[ida].min(mmin[idb]);
-            let mmaxab = mmax[ida].max(mmax[idb]);
+            let mminab = mmin[ia].min(mmin[ib]);
+            let mmaxab = mmax[ia].max(mmax[ib]);
             let costab = tmaxab - tminab;
             let costa = tmaxa - tmina;
             let costb = tmaxb - tminb;
-            if costab <= costa.min(costb) + Self::THETA_THRESH / (sza + szb) as f32
+            let sz_sum = (sza + szb) as f32;
+            if costab <= costa.min(costb) + Self::THETA_THRESH / sz_sum
                 && (mmaxab - mminab)
-                    <= (mmax[ida] - mmin[ida]).min(mmax[idb] - mmin[idb])
-                        + Self::MAG_THRESH / (sza + szb) as f32
+                    <= (mmax[ia] - mmin[ia]).min(mmax[ib] - mmin[ib]) + Self::MAG_THRESH / sz_sum
             {
-                let idab = uf.connect_nodes(ida, idb);
+                let idab = uf.connect_nodes(ida, idb) as usize;
                 tmin[idab] = tminab;
                 tmax[idab] = tmaxab;
                 mmin[idab] = mminab;
@@ -1775,11 +2066,123 @@ struct TagFamily {
     #[allow(dead_code)]
     bits: usize,
     dimension: usize,
-    #[allow(dead_code)]
     min_hamming_distance: usize,
     error_recovery_bits: usize,
     codes: &'static [u64],
     black_border: usize,
+}
+
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon", not(test)),
+    allow(dead_code)
+)]
+fn decode_codes_scalar(
+    codes: &[u64],
+    rotations: [u64; 4],
+    error_recovery_bits: usize,
+    min_hamming_distance: usize,
+) -> Option<(usize, usize, usize)> {
+    let mut best_id = 0;
+    let mut best_ham = usize::MAX;
+    let mut best_rot = 0;
+    let unique_early_exit = min_hamming_distance > 2 * error_recovery_bits;
+
+    for (id, &code) in codes.iter().enumerate() {
+        for (rot, &rotated) in rotations.iter().enumerate() {
+            let ham = (rotated ^ code).count_ones() as usize;
+            if ham < best_ham {
+                best_ham = ham;
+                best_id = id;
+                best_rot = rot;
+            }
+        }
+        if unique_early_exit && best_ham <= error_recovery_bits {
+            return Some((best_id, best_ham, best_rot));
+        }
+    }
+
+    if best_ham <= error_recovery_bits {
+        Some((best_id, best_ham, best_rot))
+    } else {
+        None
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn decode_codes_neon(
+    codes: &[u64],
+    rotations: [u64; 4],
+    error_recovery_bits: usize,
+    min_hamming_distance: usize,
+) -> Option<(usize, usize, usize)> {
+    use core::arch::aarch64::*;
+    let rot01 = vsetq_lane_u64::<1>(rotations[1], vdupq_n_u64(rotations[0]));
+    let rot23 = vsetq_lane_u64::<1>(rotations[3], vdupq_n_u64(rotations[2]));
+    let unique_early_exit = min_hamming_distance > 2 * error_recovery_bits;
+
+    let mut best_id = 0usize;
+    let mut best_ham = usize::MAX;
+    let mut best_rot = 0usize;
+
+    for (id, &code) in codes.iter().enumerate() {
+        let vc = vdupq_n_u64(code);
+        let h01 = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(
+            veorq_u64(rot01, vc),
+        )))));
+        let h23 = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(
+            veorq_u64(rot23, vc),
+        )))));
+
+        #[cfg(target_endian = "little")]
+        {
+            let h0123 = vuzp1q_u32(vreinterpretq_u32_u64(h01), vreinterpretq_u32_u64(h23));
+            if (vminvq_u32(h0123) as usize) < best_ham {
+                let hams = [
+                    vgetq_lane_u32::<0>(h0123) as usize,
+                    vgetq_lane_u32::<1>(h0123) as usize,
+                    vgetq_lane_u32::<2>(h0123) as usize,
+                    vgetq_lane_u32::<3>(h0123) as usize,
+                ];
+                for (rot, ham) in hams.into_iter().enumerate() {
+                    if ham < best_ham {
+                        best_ham = ham;
+                        best_id = id;
+                        best_rot = rot;
+                    }
+                }
+                if unique_early_exit && best_ham <= error_recovery_bits {
+                    return Some((best_id, best_ham, best_rot));
+                }
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let hams = [
+                vgetq_lane_u64::<0>(h01) as usize,
+                vgetq_lane_u64::<1>(h01) as usize,
+                vgetq_lane_u64::<0>(h23) as usize,
+                vgetq_lane_u64::<1>(h23) as usize,
+            ];
+            for (rot, ham) in hams.into_iter().enumerate() {
+                if ham < best_ham {
+                    best_ham = ham;
+                    best_id = id;
+                    best_rot = rot;
+                }
+            }
+            if unique_early_exit && best_ham <= error_recovery_bits {
+                return Some((best_id, best_ham, best_rot));
+            }
+        }
+    }
+
+    if best_ham <= error_recovery_bits {
+        Some((best_id, best_ham, best_rot))
+    } else {
+        None
+    }
 }
 
 impl TagFamily {
@@ -1810,34 +2213,32 @@ impl TagFamily {
         wr
     }
 
-    fn hamming_distance(a: u64, b: u64) -> usize {
-        (a ^ b).count_ones() as usize
-    }
-
     fn decode(&self, r_code: u64) -> Option<(usize, usize, usize)> {
-        // Try all rotations of r_code, find best match
-        let mut best_id = 0;
-        let mut best_ham = usize::MAX;
-        let mut best_rot = 0;
-
         let r90 = Self::rotate90(r_code, self.dimension);
         let r180 = Self::rotate90(r90, self.dimension);
         let rotations = [r_code, r90, r180, Self::rotate90(r180, self.dimension)];
-        for (id, &code) in self.codes.iter().enumerate() {
-            for (rot, &rotated) in rotations.iter().enumerate() {
-                let ham = Self::hamming_distance(rotated, code);
-                if ham < best_ham {
-                    best_ham = ham;
-                    best_id = id;
-                    best_rot = rot;
-                }
+
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            // SAFETY: `cfg(all(target_arch = "aarch64", target_feature = "neon"))` statically
+            // guarantees NEON is enabled for this compilation target.
+            unsafe {
+                decode_codes_neon(
+                    self.codes,
+                    rotations,
+                    self.error_recovery_bits,
+                    self.min_hamming_distance,
+                )
             }
         }
-
-        if best_ham <= self.error_recovery_bits {
-            Some((best_id, best_ham, best_rot))
-        } else {
-            None
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            decode_codes_scalar(
+                self.codes,
+                rotations,
+                self.error_recovery_bits,
+                self.min_hamming_distance,
+            )
         }
     }
 }
@@ -1845,30 +2246,30 @@ impl TagFamily {
 /// 点按像素扫描顺序写入；拟合前只对簇的根编号排序。
 #[derive(Default)]
 struct Clusters {
-    slots: Vec<usize>,
-    ranges: Vec<(usize, std::ops::Range<usize>)>,
+    slots: Vec<u32>,
+    ranges: Vec<(u32, std::ops::Range<usize>)>,
     points: Vec<XYWeight>,
 }
 
 impl Clusters {
     fn reset(&mut self, pixels: usize) {
         for (root, _) in self.ranges.drain(..) {
-            self.slots[root] = usize::MAX;
+            self.slots[root as usize] = u32::MAX;
         }
-        self.slots.resize(pixels, usize::MAX);
+        self.slots.resize(pixels, u32::MAX);
         self.points.clear();
     }
 
     // 并查集给出该簇的成员数，每个扫描到的像素只写一次。
-    fn push(&mut self, root: usize, capacity: usize, point: XYWeight) {
-        let slot = &mut self.slots[root];
-        if *slot == usize::MAX {
-            *slot = self.ranges.len();
+    fn push(&mut self, root: u32, capacity: usize, point: XYWeight) {
+        let slot = &mut self.slots[root as usize];
+        if *slot == u32::MAX {
+            *slot = self.ranges.len() as u32;
             let start = self.points.len();
             self.ranges.push((root, start..start));
             self.points.resize(start + capacity, XYWeight::default());
         }
-        let range = &mut self.ranges[*slot].1;
+        let range = &mut self.ranges[*slot as usize].1;
         self.points[range.end] = point;
         range.end += 1;
     }
@@ -1924,14 +2325,14 @@ impl DetectorScratch {
         self.fim_theta.resize_zeroed(width, height);
         self.fim_mag.resize_zeroed(width, height);
         self.uf.reset(npixels);
-        self.tmin.clear();
-        self.tmin.resize(npixels, 0.0);
-        self.tmax.clear();
-        self.tmax.resize(npixels, 0.0);
-        self.mmin.clear();
-        self.mmin.resize(npixels, 0.0);
-        self.mmax.clear();
-        self.mmax.resize(npixels, 0.0);
+        // `tmin`/`tmax`/`mmin`/`mmax` are initialized per active edge pixel in Step 4
+        // before any `merge_edges` access; avoid redundant full-frame zeroing across frames.
+        if self.tmin.len() < npixels {
+            self.tmin.resize(npixels, 0.0);
+            self.tmax.resize(npixels, 0.0);
+            self.mmin.resize(npixels, 0.0);
+            self.mmax.resize(npixels, 0.0);
+        }
 
         for bucket in &mut self.edge_buckets {
             bucket.clear();
@@ -1983,6 +2384,13 @@ impl AprilTag2Detector {
         if image.width == 0 || image.height == 0 {
             return Err(DetectionError::InvalidDimensions);
         }
+        let npixels = image
+            .width
+            .checked_mul(image.height)
+            .ok_or(DetectionError::InvalidDimensions)?;
+        if npixels > u32::MAX as usize {
+            return Err(DetectionError::InvalidDimensions);
+        }
         if image.stride < image.width {
             return Err(DetectionError::BufferTooSmall);
         }
@@ -2016,6 +2424,14 @@ impl AprilTag2Detector {
         height: usize,
         stride: usize,
     ) -> Vec<TagDetection> {
+        if width == 0
+            || height == 0
+            || width
+                .checked_mul(height)
+                .is_none_or(|n| n > u32::MAX as usize)
+        {
+            return Vec::new();
+        }
         let t_start = std::time::Instant::now();
         let family = &self.family;
         let scratch = &mut self.scratch;
@@ -2027,44 +2443,33 @@ impl AprilTag2Detector {
             .load_from_u8(gray_data, width, height, stride);
         let optical_center = (width as f32 / 2.0, height as f32 / 2.0);
 
-        // Step 2: Gaussian smoothing for segmentation (segSigma=0.8)
+        // Step 2: Gaussian smoothing for segmentation (segSigma=0.8, 3-tap separable)
         // C++: sigma=0 (no filter for bit sampling), segSigma=0.8 (for gradient)
-        let seg_sigma = 0.8f32;
-        let filtsz = ((3.0f32.max(3.0 * seg_sigma)) as usize) | 1; // odd
-        let filt = make_gaussian(seg_sigma, filtsz);
-        scratch.fim_seg.copy_from(&scratch.fim_orig);
-        scratch
-            .fim_seg
-            .filter_factored_centered(&filt, &filt, &mut scratch.filter_tmp);
+        filter_gaussian_3x3(
+            &scratch.fim_orig,
+            &mut scratch.fim_seg,
+            SEG_GAUSSIAN_KERNEL_3,
+            &mut scratch.filter_tmp,
+        );
 
         // Step 3: Compute gradient (theta + magnitude) from segmentation image
         let w = scratch.fim_seg.width();
         let h = scratch.fim_seg.height();
-
-        for y in 1..h - 1 {
-            for x in 1..w - 1 {
-                let ix = scratch.fim_seg.get(x + 1, y) - scratch.fim_seg.get(x - 1, y);
-                let iy = scratch.fim_seg.get(x, y + 1) - scratch.fim_seg.get(x, y - 1);
-                let mag = ix.mul_add(ix, iy * iy);
-                if mag >= Edge::MIN_MAG {
-                    scratch.fim_theta.set(x, y, iy.atan2(ix));
-                }
-                scratch.fim_mag.set(x, y, mag);
-            }
-        }
+        compute_gradient(&scratch.fim_seg, &mut scratch.fim_mag, &mut scratch.fim_theta);
 
         // Step 4: Union-Find edge extraction
-        for y in 0..h - 1 {
-            for x in 0..w - 1 {
+        for y in 0..h.saturating_sub(1) {
+            for x in 0..w.saturating_sub(1) {
                 let mag0 = scratch.fim_mag.get(x, y);
                 if mag0 < Edge::MIN_MAG {
                     continue;
                 }
-                scratch.mmax[y * w + x] = mag0;
-                scratch.mmin[y * w + x] = mag0;
+                let idx = y * w + x;
+                scratch.mmax[idx] = mag0;
+                scratch.mmin[idx] = mag0;
                 let theta0 = scratch.fim_theta.get(x, y);
-                scratch.tmin[y * w + x] = theta0;
-                scratch.tmax[y * w + x] = theta0;
+                scratch.tmin[idx] = theta0;
+                scratch.tmax[idx] = theta0;
                 Edge::calc_edges(
                     theta0,
                     x,
@@ -2088,17 +2493,24 @@ impl AprilTag2Detector {
         }
 
         // Step 5: Collect cluster statistics
-        let min_seg_size = 4; // matches C++ Segment::minimumSegmentSize = 4
-        for y in 0..h - 1 {
-            for x in 0..w - 1 {
-                let rep = scratch.uf.get_representative(y * w + x);
+        let min_seg_size = 4u32; // matches C++ Segment::minimumSegmentSize = 4
+        for y in 0..h.saturating_sub(1) {
+            let row_off = y * w;
+            for x in 0..w.saturating_sub(1) {
+                let idx = (row_off + x) as u32;
+                if scratch.uf.parent[idx as usize] == idx
+                    && scratch.uf.size[idx as usize] < min_seg_size
+                {
+                    continue;
+                }
+                let rep = scratch.uf.get_representative(idx);
                 let size = scratch.uf.get_set_size(rep);
                 if size < min_seg_size {
                     continue;
                 }
                 scratch.clusters.push(
                     rep,
-                    size,
+                    size as usize,
                     XYWeight {
                         x: x as f32,
                         y: y as f32,
@@ -2274,51 +2686,51 @@ impl AprilTag2Detector {
             }
 
             // Decode
-            if let Some((tag_id, ham_dist, rotation)) = family.decode(tag_code) {
-                if ham_dist <= family.error_recovery_bits {
-                    // C++: rotate homography by `rotation * 90°` CCW, then project (-1,-1)
-                    // to find the bottom-left corner of the tag in image space.
-                    // R = [[c,-s,0],[s,c,0],[0,0,1]], R*[-1,-1,1]^T = [-c+s, -s-c, 1]^T
-                    let angle = rotation as f64 * std::f64::consts::PI / 2.0;
-                    let (c, s) = (angle.cos(), angle.sin());
-                    let rx = -c + s;
-                    let ry = -s - c;
-                    quad.homography.compute();
-                    let h = quad.homography.get_h();
-                    let cxy = quad.homography.get_cxy();
-                    let ix = h[0] * rx + h[1] * ry + h[2];
-                    let iy = h[3] * rx + h[4] * ry + h[5];
-                    let z = h[6] * rx + h[7] * ry + h[8];
-                    let bottom_left: (f32, f32) = if z.abs() < 1e-10 {
-                        (0.0, 0.0)
-                    } else {
-                        ((ix / z) as f32 + cxy.0, (iy / z) as f32 + cxy.1)
-                    };
+            if let Some((tag_id, ham_dist, rotation)) = family.decode(tag_code)
+                && ham_dist <= family.error_recovery_bits
+            {
+                // C++: rotate homography by `rotation * 90°` CCW, then project (-1,-1)
+                // to find the bottom-left corner of the tag in image space.
+                // R = [[c,-s,0],[s,c,0],[0,0,1]], R*[-1,-1,1]^T = [-c+s, -s-c, 1]^T
+                let angle = rotation as f64 * std::f64::consts::PI / 2.0;
+                let (c, s) = (angle.cos(), angle.sin());
+                let rx = -c + s;
+                let ry = -s - c;
+                quad.homography.compute();
+                let h = quad.homography.get_h();
+                let cxy = quad.homography.get_cxy();
+                let ix = h[0] * rx + h[1] * ry + h[2];
+                let iy = h[3] * rx + h[4] * ry + h[5];
+                let z = h[6] * rx + h[7] * ry + h[8];
+                let bottom_left: (f32, f32) = if z.abs() < 1e-10 {
+                    (0.0, 0.0)
+                } else {
+                    ((ix / z) as f32 + cxy.0, (iy / z) as f32 + cxy.1)
+                };
 
-                    // Find quad corner closest to bottom_left, reorder from there
-                    let mut best_rot = 0;
-                    let mut best_dist = f32::MAX;
-                    for i in 0..4 {
-                        let d = dist2(bottom_left, quad.quad_points[i]).sqrt();
-                        if d < best_dist {
-                            best_dist = d;
-                            best_rot = i;
-                        }
+                // Find quad corner closest to bottom_left, reorder from there
+                let mut best_rot = 0;
+                let mut best_dist = f32::MAX;
+                for (i, &qp) in quad.quad_points.iter().enumerate() {
+                    let d = dist2(bottom_left, qp).sqrt();
+                    if d < best_dist {
+                        best_dist = d;
+                        best_rot = i;
                     }
-                    let mut ordered_corners = [(0.0f32, 0.0f32); 4];
-                    for (i, dest) in ordered_corners.iter_mut().enumerate() {
-                        *dest = quad.quad_points[(i + best_rot) % 4];
-                    }
-
-                    let center = quad.interpolate01(0.5, 0.5);
-                    scratch.detections.push((
-                        tag_id as i32,
-                        ordered_corners,
-                        (center.0, center.1),
-                        ham_dist,
-                        quad.observed_perimeter,
-                    ));
                 }
+                let mut ordered_corners = [(0.0f32, 0.0f32); 4];
+                for (i, dest) in ordered_corners.iter_mut().enumerate() {
+                    *dest = quad.quad_points[(i + best_rot) % 4];
+                }
+
+                let center = quad.interpolate01(0.5, 0.5);
+                scratch.detections.push((
+                    tag_id as i32,
+                    ordered_corners,
+                    (center.0, center.1),
+                    ham_dist,
+                    quad.observed_perimeter,
+                ));
             }
         }
 
@@ -2373,5 +2785,150 @@ impl AprilTag2Detector {
             );
         }
         scratch.final_detections.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seg_gaussian_kernel_matches_make_gaussian_bit_exact() {
+        let computed = make_gaussian(0.8f32, 3);
+        assert_eq!(computed.len(), SEG_GAUSSIAN_KERNEL_3.len());
+        for (c, k) in computed.iter().zip(SEG_GAUSSIAN_KERNEL_3.iter()) {
+            assert_eq!(c.to_bits(), k.to_bits());
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_horiz_gaussian_matches_scalar_bit_exact() {
+        let mut seed = 0x9e37_79b9u32;
+        for w in [3usize, 4, 5, 7, 8, 9, 15, 16, 17, 151, 153, 155] {
+            let h = 7usize;
+            let mut src = vec![0.0f32; w * h];
+            for v in &mut src {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = ((seed >> 24) as u8) as f32 / 255.0;
+            }
+            let mut out_scalar = vec![0.0f32; w * h];
+            let mut out_neon = vec![0.0f32; w * h];
+
+            convolve_horiz_3_scalar(&src, &mut out_scalar, w, h, SEG_GAUSSIAN_KERNEL_3);
+            // SAFETY: Test is gated by `cfg(all(target_arch = "aarch64", target_feature = "neon"))`.
+            unsafe {
+                convolve_horiz_3_neon(&src, &mut out_neon, w, h, SEG_GAUSSIAN_KERNEL_3);
+            }
+
+            for i in 0..w * h {
+                assert_eq!(
+                    out_scalar[i].to_bits(),
+                    out_neon[i].to_bits(),
+                    "horiz gaussian mismatch at w={w} idx={i}"
+                );
+            }
+        }
+        // Also exercise tiny widths < 3 via filter_gaussian_3x3 without panicking
+        for w in [1usize, 2] {
+            let mut src = FloatImage::empty();
+            src.load_from_u8(&vec![128u8; w * 3], w, 3, w);
+            let mut dst = FloatImage::empty();
+            let mut tmp = Vec::new();
+            filter_gaussian_3x3(&src, &mut dst, SEG_GAUSSIAN_KERNEL_3, &mut tmp);
+            assert_eq!(dst.data.len(), w * 3);
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_gradient_matches_scalar_bit_exact() {
+        let mut seed = 0x243f_6a88u32;
+        for w in [1usize, 2, 3, 4, 5, 7, 8, 15, 16, 151, 153, 155] {
+            let h = 9usize;
+            let mut seg = vec![0.0f32; w * h];
+            for (idx, v) in seg.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Mix flat strips (below MIN_MAG) and high-contrast edges
+                *v = if (idx / w) % 3 == 0 {
+                    0.5
+                } else {
+                    ((seed >> 24) as u8) as f32 / 255.0
+                };
+            }
+            let mut mag_s = vec![0.0f32; w * h];
+            let mut theta_s = vec![0.0f32; w * h];
+            let mut mag_n = vec![0.0f32; w * h];
+            let mut theta_n = vec![0.0f32; w * h];
+
+            compute_gradient_scalar(&seg, w, h, &mut mag_s, &mut theta_s);
+            // SAFETY: Test is gated by `cfg(all(target_arch = "aarch64", target_feature = "neon"))`.
+            unsafe {
+                compute_gradient_neon(&seg, w, h, &mut mag_n, &mut theta_n);
+            }
+
+            for i in 0..w * h {
+                assert_eq!(
+                    mag_s[i].to_bits(),
+                    mag_n[i].to_bits(),
+                    "mag mismatch at w={w} idx={i}"
+                );
+                assert_eq!(
+                    theta_s[i].to_bits(),
+                    theta_n[i].to_bits(),
+                    "theta mismatch at w={w} idx={i}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_decode_matches_scalar_bit_exact() {
+        let family = TagFamily::new(1);
+        let check = |r_code: u64| {
+            let r90 = TagFamily::rotate90(r_code, family.dimension);
+            let r180 = TagFamily::rotate90(r90, family.dimension);
+            let rots = [
+                r_code,
+                r90,
+                r180,
+                TagFamily::rotate90(r180, family.dimension),
+            ];
+            let s = decode_codes_scalar(
+                family.codes,
+                rots,
+                family.error_recovery_bits,
+                family.min_hamming_distance,
+            );
+            // SAFETY: Test is gated by `cfg(all(target_arch = "aarch64", target_feature = "neon"))`.
+            let n = unsafe {
+                decode_codes_neon(
+                    family.codes,
+                    rots,
+                    family.error_recovery_bits,
+                    family.min_hamming_distance,
+                )
+            };
+            assert_eq!(s, n, "decode mismatch for r_code=0x{r_code:09x}");
+        };
+
+        // All 587 valid codes: exact + rotated + 1-bit flipped
+        for (idx, &code) in TAG36H11_CODES.iter().enumerate() {
+            check(code);
+            check(code ^ (1u64 << (idx % 36)));
+            let r90 = TagFamily::rotate90(code, 6);
+            check(r90);
+            check(r90 ^ (1u64 << ((idx * 7) % 36)));
+        }
+
+        // Pseudo-random non-matching codes
+        let mut state = 0xdead_beef_cafe_babe_u64;
+        for _ in 0..500 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            check(state & ((1u64 << 36) - 1));
+        }
     }
 }

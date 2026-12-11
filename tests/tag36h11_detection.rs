@@ -77,6 +77,7 @@ fn detect_all_tag36h11_individual_tags() {
     let dir = test_images_dir();
     let mut total = 0usize;
     let mut failed: Vec<(String, String)> = Vec::new();
+    let mut detector = AprilTag2Detector::new();
 
     for entry in std::fs::read_dir(&dir).expect("cannot read test-images dir") {
         let entry = entry.expect("bad dir entry");
@@ -92,7 +93,6 @@ fn detect_all_tag36h11_individual_tags() {
         let canvas = 300; // px
         let (scaled, sw, sh) = embed_tag_on_white(&gray_data, w, h, canvas);
 
-        let mut detector = AprilTag2Detector::new();
         let detections = detector.detect_on_gray(&scaled, sw, sh);
 
         let found = detections
@@ -170,58 +170,61 @@ fn gray_image_view_respects_row_stride() {
     use apriltag2_rs::{DetectionError, GrayImageView};
 
     let (tag, tw, th) = to_gray(&test_images_dir().join("tag36_11_00042.png"));
-    let (pixels, width, height) = embed_tag_on_white(&tag, tw, th, 151);
     let mut detector = AprilTag2Detector::new();
-    let packed = GrayImageView {
-        pixels: &pixels,
-        width,
-        height,
-        stride: width,
-    };
-    let expected = detector.detect(packed.clone()).expect("valid packed input");
-    assert!(expected.iter().any(|tag| tag.0 == 42));
-    assert_eq!(expected, detector.detect_on_gray(&pixels, width, height));
 
-    for padding in [16, 64] {
-        let stride = width + padding;
-        let mut padded: Vec<u8> = (0..stride * height).map(|i| (i % 251) as u8).collect();
-        for (src, dst) in pixels
-            .chunks_exact(width)
-            .zip(padded.chunks_exact_mut(stride))
-        {
-            dst[..width].copy_from_slice(src);
+    for canvas in [151u32, 153, 155] {
+        let (pixels, width, height) = embed_tag_on_white(&tag, tw, th, canvas);
+        let packed = GrayImageView {
+            pixels: &pixels,
+            width,
+            height,
+            stride: width,
+        };
+        let expected = detector.detect(packed.clone()).expect("valid packed input");
+        assert!(expected.iter().any(|tag| tag.0 == 42));
+        assert_eq!(expected, detector.detect_on_gray(&pixels, width, height));
+
+        for padding in [16, 64] {
+            let stride = width + padding;
+            let mut padded: Vec<u8> = (0..stride * height).map(|i| (i % 251) as u8).collect();
+            for (src, dst) in pixels
+                .chunks_exact(width)
+                .zip(padded.chunks_exact_mut(stride))
+            {
+                dst[..width].copy_from_slice(src);
+            }
+            let view = GrayImageView {
+                pixels: &padded,
+                stride,
+                ..packed
+            };
+            assert_eq!(detector.detect(view.clone()), Ok(expected.clone()));
+            let short = GrayImageView {
+                pixels: &padded[..padded.len() - 1],
+                ..view
+            };
+            assert_eq!(detector.detect(short), Err(DetectionError::BufferTooSmall));
         }
-        let view = GrayImageView {
-            pixels: &padded,
-            stride,
-            ..packed
-        };
-        assert_eq!(detector.detect(view.clone()), Ok(expected.clone()));
-        let short = GrayImageView {
-            pixels: &padded[..padded.len() - 1],
-            ..view
-        };
-        assert_eq!(detector.detect(short), Err(DetectionError::BufferTooSmall));
+        assert_eq!(
+            detector.detect(GrayImageView {
+                stride: usize::MAX,
+                ..packed
+            }),
+            Err(DetectionError::BufferTooSmall)
+        );
+        assert_eq!(
+            detector.detect(GrayImageView {
+                stride: width - 1,
+                ..packed
+            }),
+            Err(DetectionError::BufferTooSmall)
+        );
+        assert_eq!(
+            detector.detect(GrayImageView {
+                height: 0,
+                ..packed
+            }),
+            Err(DetectionError::InvalidDimensions)
+        );
     }
-    assert_eq!(
-        detector.detect(GrayImageView {
-            stride: usize::MAX,
-            ..packed
-        }),
-        Err(DetectionError::BufferTooSmall)
-    );
-    assert_eq!(
-        detector.detect(GrayImageView {
-            stride: width - 1,
-            ..packed
-        }),
-        Err(DetectionError::BufferTooSmall)
-    );
-    assert_eq!(
-        detector.detect(GrayImageView {
-            height: 0,
-            ..packed
-        }),
-        Err(DetectionError::InvalidDimensions)
-    );
 }

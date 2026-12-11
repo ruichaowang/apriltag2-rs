@@ -1,7 +1,8 @@
 [package]
 name = "apriltag2-rs"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.100.1"
 license = "LGPL-2.1-only"
 description = "Pure Rust port of the legacy AprilTags/AprilTag2 detector"
 readme = "README.md"
@@ -19,3 +20,6 @@ exclude = [
 
 [dev-dependencies]
 image = "0.25"
+
+[profile.dev.package.image]
+opt-level = 3

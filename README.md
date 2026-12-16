@@ -23,6 +23,19 @@ floating-point operations and traversal order that can affect detection results.
 See [detector internals](docs/DETECTOR.md#what-the-performance-changes-save) for
 the before-and-after paths, tradeoffs, and regression coverage.
 
+## Optional candidate re-read
+
+`AprilTag2Detector::new()` keeps the default decoding path. Call
+`with_reread_near_miss(true)` (or `set_reread_near_miss(true)`) to opt into a
+candidate-level re-read: when the primary nearest-pixel decode fails and the
+candidate code is at Hamming distance `2..=4` from the dictionary, the same
+candidate grid is re-sampled with bilinear interpolation and accepted only at
+Hamming distance `<= 1`. The primary decode still uses the 12-bit lookup index;
+the near-miss distance scan runs only after a primary miss. Accepted detections
+then follow the same corner ordering and overlap deduplication;
+`last_reread_stats()` returns the number of triggered candidates and recovered
+detections. With the flag disabled the detection output is unchanged.
+
 ## Detect tags
 
 Use `detect` for grayscale frames with an explicit stride in bytes. Pass

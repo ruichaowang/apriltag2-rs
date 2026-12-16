@@ -30,6 +30,8 @@
 //! }
 //! ```
 
+use std::sync::LazyLock;
+
 /// Tag36h11 编码表（587 个条目，来自 AprilTag2 C++ 头文件）
 const TAG36H11_CODES: &[u64] = &[
     0xd5d628584,
@@ -625,6 +627,16 @@ const _: () = assert!(
     "TAG36H11_CODES must have 587 entries"
 );
 
+/// 返回指定 Tag36h11 标签 ID 的 36-bit 码字；ID 越界时返回 `None`。
+///
+/// 码字位序与检测器解码内部使用的 `TAG36H11_CODES` 表一致，供独立复核或
+/// 合成渲染等下游验证工具使用。
+pub fn tag36h11_code(tag_id: i32) -> Option<u64> {
+    usize::try_from(tag_id)
+        .ok()
+        .and_then(|idx| TAG36H11_CODES.get(idx).copied())
+}
+
 /// 像素坐标点（f32 精度）
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PixelPoint {
@@ -693,6 +705,17 @@ pub struct TagDetection {
     pub center: PixelPoint,
     pub hamming: u8,
     pub perimeter_px: f32,
+}
+
+/// 候选级双线性重读统计（仅当 `reread_near_miss` 开启时更新）。
+///
+/// `candidates` 为主检解码失败且与字典最小汉明距离落在 `2..=4` 的
+/// Quad 数量；`recovered` 为双线性重读后以 `hamming <= 1` 通过验收
+/// 并进入 Step 9 去重的数量。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RereadStats {
+    pub candidates: usize,
+    pub recovered: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -780,6 +803,32 @@ impl FloatImage {
     fn get(&self, x: usize, y: usize) -> f32 {
         self.data[y * self.width + x]
     }
+
+    /// 以整数像素中心为采样点的双线性插值；越界或非有限坐标返回 `None`。
+    #[inline]
+    fn bilinear_get(&self, x: f32, y: f32) -> Option<f32> {
+        if self.width == 0 || self.height == 0 || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let max_x = (self.width - 1) as f32;
+        let max_y = (self.height - 1) as f32;
+        if x < 0.0 || y < 0.0 || x > max_x || y > max_y {
+            return None;
+        }
+        let x0 = x.floor() as usize;
+        let y0 = y.floor() as usize;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = x - x0 as f32;
+        let ty = y - y0 as f32;
+        let v00 = self.get(x0, y0);
+        let v10 = self.get(x1, y0);
+        let v01 = self.get(x0, y1);
+        let v11 = self.get(x1, y1);
+        let top = v00 + (v10 - v00) * tx;
+        let bottom = v01 + (v11 - v01) * tx;
+        Some(top + (bottom - top) * ty)
+    }
     #[inline]
     fn width(&self) -> usize {
         self.width
@@ -866,147 +915,276 @@ fn convolve_horiz_3_interior_scalar(src_row: &[f32], dst_interior: &mut [f32], k
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline]
 #[target_feature(enable = "neon")]
-fn convolve_horiz_3_neon(src: &[f32], tmp: &mut [f32], w: usize, hh: usize, k: [f32; 3]) {
+fn convolve_horiz_3_row_neon(src_row: &[f32], dst_row: &mut [f32], k: [f32; 3]) {
     use core::arch::aarch64::*;
+    let w = src_row.len();
     let [h0, h1, h2] = k;
     let vh0 = vdupq_n_f32(h0);
     let vh1 = vdupq_n_f32(h1);
     let vh2 = vdupq_n_f32(h2);
 
+    // x = 0 (left clamped boundary, k = 2, 1, 0)
+    let mut acc_l = 0.0f64;
+    acc_l += (src_row[1] * h2) as f64;
+    acc_l += (src_row[0] * h1) as f64;
+    acc_l += (src_row[0] * h0) as f64;
+    dst_row[0] = acc_l as f32;
+
+    // Interior x in 1..w-1 (4-lane NEON, exact f32*f32 -> f64 order k = 2, 1, 0)
+    let dst_interior = &mut dst_row[1..w - 1];
+    let (dst_chunks, dst_rem) = dst_interior.as_chunks_mut::<4>();
+    for (chunk_idx, out_chunk) in dst_chunks.iter_mut().enumerate() {
+        let i = chunk_idx * 4;
+        let Some(&[s0, s1, s2, s3, s4, s5]) = src_row.get(i..i + 6).and_then(|s| s.as_array::<6>())
+        else {
+            break;
+        };
+        let v_r = load4_f32([s2, s3, s4, s5]);
+        let v_c = load4_f32([s1, s2, s3, s4]);
+        let v_l = load4_f32([s0, s1, s2, s3]);
+        let p2 = vmulq_f32(v_r, vh2);
+        let p1 = vmulq_f32(v_c, vh1);
+        let p0 = vmulq_f32(v_l, vh0);
+
+        let lo = vaddq_f64(
+            vaddq_f64(
+                vcvt_f64_f32(vget_low_f32(p2)),
+                vcvt_f64_f32(vget_low_f32(p1)),
+            ),
+            vcvt_f64_f32(vget_low_f32(p0)),
+        );
+        let hi = vaddq_f64(
+            vaddq_f64(vcvt_high_f64_f32(p2), vcvt_high_f64_f32(p1)),
+            vcvt_high_f64_f32(p0),
+        );
+        let out = vcvt_high_f32_f64(vcvt_f32_f64(lo), hi);
+        *out_chunk = store4_f32(out);
+    }
+    if !dst_rem.is_empty() {
+        let tail = dst_chunks.len() * 4;
+        convolve_horiz_3_interior_scalar(&src_row[tail..], dst_rem, k);
+    }
+
+    // x = w - 1 (right clamped boundary, k = 2, 1, 0)
+    let mut acc_r = 0.0f64;
+    acc_r += (src_row[w - 1] * h2) as f64;
+    acc_r += (src_row[w - 1] * h1) as f64;
+    acc_r += (src_row[w - 2] * h0) as f64;
+    dst_row[w - 1] = acc_r as f32;
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn convolve_horiz_3_neon(src: &[f32], tmp: &mut [f32], w: usize, hh: usize, k: [f32; 3]) {
     for y in 0..hh {
         let row_off = y * w;
-        let src_row = &src[row_off..row_off + w];
-        let dst_row = &mut tmp[row_off..row_off + w];
+        convolve_horiz_3_row_neon(
+            &src[row_off..row_off + w],
+            &mut tmp[row_off..row_off + w],
+            k,
+        );
+    }
+}
 
-        // x = 0 (left clamped boundary, k = 2, 1, 0)
-        let mut acc_l = 0.0f64;
-        acc_l += (src_row[1] * h2) as f64;
-        acc_l += (src_row[0] * h1) as f64;
-        acc_l += (src_row[0] * h0) as f64;
-        dst_row[0] = acc_l as f32;
-
-        // Interior x in 1..w-1 (4-lane NEON, exact f32*f32 -> f64 order k = 2, 1, 0)
-        let dst_interior = &mut dst_row[1..w - 1];
-        let (dst_chunks, dst_rem) = dst_interior.as_chunks_mut::<4>();
-        for (chunk_idx, out_chunk) in dst_chunks.iter_mut().enumerate() {
-            let i = chunk_idx * 4;
-            let Some(&[s0, s1, s2, s3, s4, s5]) =
-                src_row.get(i..i + 6).and_then(|s| s.as_array::<6>())
-            else {
-                break;
-            };
-            let v_r = load4_f32([s2, s3, s4, s5]);
-            let v_c = load4_f32([s1, s2, s3, s4]);
-            let v_l = load4_f32([s0, s1, s2, s3]);
-            let p2 = vmulq_f32(v_r, vh2);
-            let p1 = vmulq_f32(v_c, vh1);
-            let p0 = vmulq_f32(v_l, vh0);
-
-            let lo = vaddq_f64(
-                vaddq_f64(
-                    vcvt_f64_f32(vget_low_f32(p2)),
-                    vcvt_f64_f32(vget_low_f32(p1)),
-                ),
-                vcvt_f64_f32(vget_low_f32(p0)),
-            );
-            let hi = vaddq_f64(
-                vaddq_f64(vcvt_high_f64_f32(p2), vcvt_high_f64_f32(p1)),
-                vcvt_high_f64_f32(p0),
-            );
-            let out = vcvt_high_f32_f64(vcvt_f32_f64(lo), hi);
-            *out_chunk = store4_f32(out);
+#[inline]
+fn convolve_horiz_3_small_row(src_row: &[f32], dst_row: &mut [f32], k: [f32; 3]) {
+    let w = src_row.len();
+    for (x, out) in dst_row.iter_mut().enumerate() {
+        let mut acc = 0.0f64;
+        for (ki, &kv) in k.iter().enumerate().rev() {
+            let sx = ((x as isize) + (ki as isize) - 1).clamp(0, w as isize - 1) as usize;
+            acc += (src_row[sx] * kv) as f64;
         }
-        if !dst_rem.is_empty() {
-            let tail = dst_chunks.len() * 4;
-            convolve_horiz_3_interior_scalar(&src_row[tail..], dst_rem, k);
-        }
-
-        // x = w - 1 (right clamped boundary, k = 2, 1, 0)
-        let mut acc_r = 0.0f64;
-        acc_r += (src_row[w - 1] * h2) as f64;
-        acc_r += (src_row[w - 1] * h1) as f64;
-        acc_r += (src_row[w - 2] * h0) as f64;
-        dst_row[w - 1] = acc_r as f32;
+        *out = acc as f32;
     }
 }
 
 #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
-fn convolve_horiz_3_scalar(src: &[f32], tmp: &mut [f32], w: usize, hh: usize, k: [f32; 3]) {
+#[inline]
+fn convolve_horiz_3_row_scalar(src_row: &[f32], dst_row: &mut [f32], k: [f32; 3]) {
+    let w = src_row.len();
     let [h0, h1, h2] = k;
+
+    let mut acc_l = 0.0f64;
+    acc_l += (src_row[1] * h2) as f64;
+    acc_l += (src_row[0] * h1) as f64;
+    acc_l += (src_row[0] * h0) as f64;
+    dst_row[0] = acc_l as f32;
+
+    convolve_horiz_3_interior_scalar(src_row, &mut dst_row[1..w - 1], k);
+
+    let mut acc_r = 0.0f64;
+    acc_r += (src_row[w - 1] * h2) as f64;
+    acc_r += (src_row[w - 1] * h1) as f64;
+    acc_r += (src_row[w - 2] * h0) as f64;
+    dst_row[w - 1] = acc_r as f32;
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "neon"))]
+fn convolve_horiz_3_scalar(src: &[f32], tmp: &mut [f32], w: usize, hh: usize, k: [f32; 3]) {
     for y in 0..hh {
         let row_off = y * w;
-        let src_row = &src[row_off..row_off + w];
-        let dst_row = &mut tmp[row_off..row_off + w];
+        convolve_horiz_3_row_scalar(
+            &src[row_off..row_off + w],
+            &mut tmp[row_off..row_off + w],
+            k,
+        );
+    }
+}
 
-        let mut acc_l = 0.0f64;
-        acc_l += (src_row[1] * h2) as f64;
-        acc_l += (src_row[0] * h1) as f64;
-        acc_l += (src_row[0] * h0) as f64;
-        dst_row[0] = acc_l as f32;
+/// Vertical 3-tap convolution for one row. Preserves the exact scalar
+/// IEEE-754 evaluation order: `((0 + r2*v2) + r1*v1) + r0*v0` as f64, then f32.
+#[inline]
+fn convolve_vert_3_row_scalar(
+    row0: &[f32],
+    row1: &[f32],
+    row2: &[f32],
+    out_row: &mut [f32],
+    k: [f32; 3],
+) {
+    let [v0, v1, v2] = k;
+    for x in 0..out_row.len() {
+        let mut acc = 0.0f64;
+        acc += (row2[x] * v2) as f64;
+        acc += (row1[x] * v1) as f64;
+        acc += (row0[x] * v0) as f64;
+        out_row[x] = acc as f32;
+    }
+}
 
-        convolve_horiz_3_interior_scalar(src_row, &mut dst_row[1..w - 1], k);
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn convolve_vert_3_neon(
+    row0: &[f32],
+    row1: &[f32],
+    row2: &[f32],
+    out_row: &mut [f32],
+    k: [f32; 3],
+) {
+    use core::arch::aarch64::*;
+    let [v0, v1, v2] = k;
+    let vv0 = vdupq_n_f32(v0);
+    let vv1 = vdupq_n_f32(v1);
+    let vv2 = vdupq_n_f32(v2);
+    let zero = vdupq_n_f64(0.0);
 
-        let mut acc_r = 0.0f64;
-        acc_r += (src_row[w - 1] * h2) as f64;
-        acc_r += (src_row[w - 1] * h1) as f64;
-        acc_r += (src_row[w - 2] * h0) as f64;
-        dst_row[w - 1] = acc_r as f32;
+    let (chunks, rem) = out_row.as_chunks_mut::<4>();
+    for (chunk_idx, out_chunk) in chunks.iter_mut().enumerate() {
+        let i = chunk_idx * 4;
+        let (Some(&[a0, a1, a2, a3]), Some(&[b0, b1, b2, b3]), Some(&[c0, c1, c2, c3])) = (
+            row0.get(i..i + 4).and_then(|s| s.as_array::<4>()),
+            row1.get(i..i + 4).and_then(|s| s.as_array::<4>()),
+            row2.get(i..i + 4).and_then(|s| s.as_array::<4>()),
+        ) else {
+            break;
+        };
+        let p2 = vmulq_f32(load4_f32([c0, c1, c2, c3]), vv2);
+        let p1 = vmulq_f32(load4_f32([b0, b1, b2, b3]), vv1);
+        let p0 = vmulq_f32(load4_f32([a0, a1, a2, a3]), vv0);
+
+        let lo = vaddq_f64(
+            vaddq_f64(
+                vaddq_f64(zero, vcvt_f64_f32(vget_low_f32(p2))),
+                vcvt_f64_f32(vget_low_f32(p1)),
+            ),
+            vcvt_f64_f32(vget_low_f32(p0)),
+        );
+        let hi = vaddq_f64(
+            vaddq_f64(
+                vaddq_f64(zero, vcvt_high_f64_f32(p2)),
+                vcvt_high_f64_f32(p1),
+            ),
+            vcvt_high_f64_f32(p0),
+        );
+        let out = vcvt_high_f32_f64(vcvt_f32_f64(lo), hi);
+        *out_chunk = store4_f32(out);
+    }
+    if !rem.is_empty() {
+        let tail = chunks.len() * 4;
+        convolve_vert_3_row_scalar(&row0[tail..], &row1[tail..], &row2[tail..], rem, k);
+    }
+}
+
+#[inline]
+fn convolve_horiz_3_row(src_row: &[f32], dst_row: &mut [f32], k: [f32; 3]) {
+    if src_row.len() < 3 {
+        convolve_horiz_3_small_row(src_row, dst_row, k);
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `cfg(all(target_arch = "aarch64", target_feature = "neon"))` statically
+        // guarantees NEON is enabled for this compilation target.
+        unsafe { convolve_horiz_3_row_neon(src_row, dst_row, k) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        convolve_horiz_3_row_scalar(src_row, dst_row, k);
+    }
+}
+
+#[inline]
+fn convolve_vert_3_row(row0: &[f32], row1: &[f32], row2: &[f32], out_row: &mut [f32], k: [f32; 3]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `cfg(all(target_arch = "aarch64", target_feature = "neon"))` statically
+        // guarantees NEON is enabled for this compilation target.
+        unsafe { convolve_vert_3_neon(row0, row1, row2, out_row, k) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        convolve_vert_3_row_scalar(row0, row1, row2, out_row, k);
     }
 }
 
 /// 1D separable 3-tap Gaussian convolution (`src -> dst`, centered, same-size output).
-fn filter_gaussian_3x3(src: &FloatImage, dst: &mut FloatImage, k: [f32; 3], tmp: &mut Vec<f32>) {
+///
+/// Horizontal and vertical passes are fused into a streaming pipeline over a
+/// 3-row ring buffer (`3 * width` floats), avoiding a frame-sized temporary.
+fn filter_gaussian_3x3(
+    src: &FloatImage,
+    dst: &mut FloatImage,
+    k: [f32; 3],
+    ring_rows: &mut Vec<f32>,
+) {
     let w = src.width;
     let hh = src.height;
     dst.resize(w, hh);
     if w == 0 || hh == 0 {
         return;
     }
-    tmp.resize(w * hh, 0.0);
-
-    // Horizontal pass: src.data -> tmp
-    if w < 3 {
-        for y in 0..hh {
-            let row_off = y * w;
-            for x in 0..w {
-                let mut acc = 0.0f64;
-                for (ki, &kv) in k.iter().enumerate().rev() {
-                    let sx = ((x as isize) + (ki as isize) - 1).clamp(0, w as isize - 1) as usize;
-                    acc += (src.data[row_off + sx] * kv) as f64;
-                }
-                tmp[row_off + x] = acc as f32;
-            }
-        }
-    } else {
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        {
-            // SAFETY: `cfg(all(target_arch = "aarch64", target_feature = "neon"))` statically
-            // guarantees NEON is enabled for this compilation target.
-            unsafe { convolve_horiz_3_neon(&src.data, tmp, w, hh, k) };
-        }
-        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-        {
-            convolve_horiz_3_scalar(&src.data, tmp, w, hh, k);
-        }
+    if ring_rows.len() < 3 * w {
+        ring_rows.resize(3 * w, 0.0);
     }
 
-    // Vertical pass: tmp -> dst.data (hoisted row slices allow auto-vectorization)
-    let [v0, v1, v2] = k;
+    // Horizontal row 0 into slot 0.
+    convolve_horiz_3_row(&src.data[0..w], &mut ring_rows[0..w], k);
+
     for y in 0..hh {
-        let sy0 = y.saturating_sub(1) * w;
-        let sy1 = y * w;
-        let sy2 = (y + 1).min(hh - 1) * w;
-        let row0 = &tmp[sy0..sy0 + w];
-        let row1 = &tmp[sy1..sy1 + w];
-        let row2 = &tmp[sy2..sy2 + w];
-        let out_row = &mut dst.data[sy1..sy1 + w];
-        for x in 0..w {
-            let mut acc = 0.0f64;
-            acc += (row2[x] * v2) as f64;
-            acc += (row1[x] * v1) as f64;
-            acc += (row0[x] * v0) as f64;
-            out_row[x] = acc as f32;
+        // Produce the horizontal row needed for the next vertical output row.
+        let new_row = y + 1;
+        if new_row < hh {
+            let slot = new_row % 3;
+            convolve_horiz_3_row(
+                &src.data[new_row * w..(new_row + 1) * w],
+                &mut ring_rows[slot * w..(slot + 1) * w],
+                k,
+            );
         }
+
+        let y0 = y.saturating_sub(1);
+        let y1 = y;
+        let y2 = (y + 1).min(hh - 1);
+        let s0 = (y0 % 3) * w;
+        let s1 = (y1 % 3) * w;
+        let s2 = (y2 % 3) * w;
+        let row0 = &ring_rows[s0..s0 + w];
+        let row1 = &ring_rows[s1..s1 + w];
+        let row2 = &ring_rows[s2..s2 + w];
+        let out_row = &mut dst.data[y * w..(y + 1) * w];
+        convolve_vert_3_row(row0, row1, row2, out_row, k);
     }
 }
 
@@ -1078,8 +1256,10 @@ fn compute_gradient_neon(
         let (mag_chunks, mag_rem) = mag_out.as_chunks_mut::<4>();
         let (theta_chunks, theta_rem) = theta_out.as_chunks_mut::<4>();
 
-        for (chunk_idx, (mag_c, theta_c)) in
-            mag_chunks.iter_mut().zip(theta_chunks.iter_mut()).enumerate()
+        for (chunk_idx, (mag_c, theta_c)) in mag_chunks
+            .iter_mut()
+            .zip(theta_chunks.iter_mut())
+            .enumerate()
         {
             let i = chunk_idx * 4;
             let Some(&[c0, c1, c2, c3, c4, c5]) =
@@ -1130,11 +1310,7 @@ fn compute_gradient_neon(
 }
 
 #[inline]
-fn compute_gradient(
-    seg: &FloatImage,
-    fim_mag: &mut FloatImage,
-    fim_theta: &mut FloatImage,
-) {
+fn compute_gradient(seg: &FloatImage, fim_mag: &mut FloatImage, fim_theta: &mut FloatImage) {
     let w = seg.width();
     let h = seg.height();
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -1170,6 +1346,17 @@ impl UnionFindSimple {
         self.parent.extend(0..n as u32);
         self.size.clear();
         self.size.resize(n, 1);
+    }
+
+    /// Restore only the pixels touched by the previous frame. All nodes that can
+    /// be modified by merge or path compression are active pixels reported by
+    /// the raster pass, so the remaining nodes already hold identity state.
+    fn reset_active(&mut self, active: &[u32]) {
+        for &p in active {
+            let i = p as usize;
+            self.parent[i] = p;
+            self.size[i] = 1;
+        }
     }
 
     fn get_representative(&mut self, mut a: u32) -> u32 {
@@ -1454,8 +1641,12 @@ impl Segment {
 /// 二维固定网格，用于快速查找相邻线段
 ///
 /// 将线段端点按网格单元分组，加速 quad 搜索中的邻近线段查询。
+/// 每个网格桶使用扁平侵入式链表：`head[cell]` 存最近插入的段索引，
+/// `next[seg]` 指向上一个插入到同一桶的段（头插 + 正序遍历等价于原 LIFO）。
 struct Gridder {
-    cells: Vec<Vec<usize>>,
+    head: Vec<i32>,
+    dirty_cells: Vec<u32>,
+    next: Vec<i32>,
     width: usize,
     height: usize,
     n_cells_x: usize,
@@ -1466,7 +1657,9 @@ struct Gridder {
 impl Gridder {
     fn new() -> Self {
         Self {
-            cells: Vec::new(),
+            head: Vec::new(),
+            dirty_cells: Vec::new(),
+            next: Vec::new(),
             width: 0,
             height: 0,
             n_cells_x: 0,
@@ -1475,19 +1668,23 @@ impl Gridder {
         }
     }
 
-    fn reset(&mut self, width: usize, height: usize, cell_size: usize) {
+    fn reset(&mut self, width: usize, height: usize, cell_size: usize, segment_count: usize) {
         let cell_size = cell_size as f32;
         let n_cells_x = (width as f32 / cell_size + 1.0) as usize;
         let n_cells_y = (height as f32 / cell_size + 1.0) as usize;
         let cell_count = n_cells_x * n_cells_y;
-        if self.cells.len() != cell_count {
-            self.cells.clear();
-            self.cells.resize_with(cell_count, Vec::new);
+        if self.head.len() != cell_count {
+            self.head.clear();
+            self.head.resize(cell_count, -1);
+            self.dirty_cells.clear();
         } else {
-            for cell in &mut self.cells {
-                cell.clear();
+            for &cell in &self.dirty_cells {
+                self.head[cell as usize] = -1;
             }
+            self.dirty_cells.clear();
         }
+        self.next.clear();
+        self.next.resize(segment_count, -1);
         self.width = width;
         self.height = height;
         self.n_cells_x = n_cells_x;
@@ -1501,7 +1698,15 @@ impl Gridder {
         if cx >= self.n_cells_x || cy >= self.n_cells_y {
             return;
         }
-        self.cells[cy * self.n_cells_x + cx].push(seg_idx);
+        let cell = cy * self.n_cells_x + cx;
+        let old_head = self.head[cell];
+        if old_head == -1 {
+            self.dirty_cells.push(cell as u32);
+        }
+        debug_assert!(seg_idx <= i32::MAX as usize);
+        debug_assert!(seg_idx < self.next.len());
+        self.next[seg_idx] = old_head;
+        self.head[cell] = seg_idx as i32;
     }
 
     fn find<F>(&self, x: f32, y: f32, radius: f32, mut f: F)
@@ -1527,10 +1732,11 @@ impl Gridder {
         cy_max = cy_max.min(n_cells_y - 1);
         for cy in cy_min..=cy_max {
             for cx in cx_min..=cx_max {
-                let indices = &self.cells[cy as usize * self.n_cells_x + cx as usize];
-                // LIFO: iterate in reverse insertion order to match C++ Gridder (linked list prepend)
-                for &idx in indices.iter().rev() {
-                    f(idx);
+                let mut idx = self.head[cy as usize * self.n_cells_x + cx as usize];
+                // LIFO order matches the previous reverse iteration over insertion order.
+                while idx != -1 {
+                    f(idx as usize);
+                    idx = self.next[idx as usize];
                 }
             }
         }
@@ -1555,7 +1761,7 @@ fn line_intersection(
     let m10 = p2.1 - p1.1; // parent raw dy
     let m01 = -(p4.0 - p3.0); // -child raw dx (NOT normalized)
     let m11 = -(p4.1 - p3.1); // -child raw dy (NOT normalized)
-                              // Match C++: m00*m11 - m01*m10 as separate operations (no FMA)
+    // Match C++: m00*m11 - m01*m10 as separate operations (no FMA)
     let det = m00 * m11 - m01 * m10;
     if det.abs() < 1e-10 {
         return None;
@@ -1861,7 +2067,7 @@ impl GrayModel {
     fn add_observation(&mut self, x: f32, y: f32, gray: f32) {
         // Match C++ GrayModel::addObservation: products computed as float, then stored in double.
         let xy = x * y; // f32 * f32 = f32
-                        // basis [x, y, x*y, 1] — accumulate upper triangle of A'A
+        // basis [x, y, x*y, 1] — accumulate upper triangle of A'A
         self.aa[0][0] += (x * x) as f64;
         self.aa[0][1] += xy as f64;
         self.aa[0][2] += (x * xy) as f64;
@@ -2123,6 +2329,7 @@ struct TagFamily {
     error_recovery_bits: usize,
     codes: &'static [u64],
     black_border: usize,
+    lookup12: Option<&'static TagLookup12>,
 }
 
 #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
@@ -2235,15 +2442,263 @@ fn decode_codes_neon(
     }
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+fn decode_with_nearest_scalar(
+    codes: &[u64],
+    rotations: [u64; 4],
+    error_recovery_bits: usize,
+    min_hamming_distance: usize,
+) -> (Option<(usize, usize, usize)>, usize) {
+    let mut best_id = 0usize;
+    let mut best_ham = usize::MAX;
+    let mut best_rot = 0usize;
+    let unique_early_exit = min_hamming_distance > 2 * error_recovery_bits;
+    for (id, &code) in codes.iter().enumerate() {
+        for (rot, &rotated) in rotations.iter().enumerate() {
+            let ham = (rotated ^ code).count_ones() as usize;
+            if ham < best_ham {
+                best_ham = ham;
+                best_id = id;
+                best_rot = rot;
+            }
+        }
+        if unique_early_exit && best_ham <= error_recovery_bits {
+            return (Some((best_id, best_ham, best_rot)), best_ham);
+        }
+    }
+    let accepted = if best_ham <= error_recovery_bits {
+        Some((best_id, best_ham, best_rot))
+    } else {
+        None
+    };
+    (accepted, best_ham)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[target_feature(enable = "neon")]
+fn decode_with_nearest_neon(
+    codes: &[u64],
+    rotations: [u64; 4],
+    error_recovery_bits: usize,
+    min_hamming_distance: usize,
+) -> (Option<(usize, usize, usize)>, usize) {
+    use core::arch::aarch64::*;
+    let rot01 = vsetq_lane_u64::<1>(rotations[1], vdupq_n_u64(rotations[0]));
+    let rot23 = vsetq_lane_u64::<1>(rotations[3], vdupq_n_u64(rotations[2]));
+    let unique_early_exit = min_hamming_distance > 2 * error_recovery_bits;
+    let mut best_id = 0usize;
+    let mut best_ham = usize::MAX;
+    let mut best_rot = 0usize;
+    for (id, &code) in codes.iter().enumerate() {
+        let vc = vdupq_n_u64(code);
+        let h01 = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(
+            veorq_u64(rot01, vc),
+        )))));
+        let h23 = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(
+            veorq_u64(rot23, vc),
+        )))));
+        #[cfg(target_endian = "little")]
+        {
+            let h0123 = vuzp1q_u32(vreinterpretq_u32_u64(h01), vreinterpretq_u32_u64(h23));
+            if (vminvq_u32(h0123) as usize) < best_ham {
+                let hams = [
+                    vgetq_lane_u32::<0>(h0123) as usize,
+                    vgetq_lane_u32::<1>(h0123) as usize,
+                    vgetq_lane_u32::<2>(h0123) as usize,
+                    vgetq_lane_u32::<3>(h0123) as usize,
+                ];
+                for (rot, ham) in hams.into_iter().enumerate() {
+                    if ham < best_ham {
+                        best_ham = ham;
+                        best_id = id;
+                        best_rot = rot;
+                    }
+                }
+                if unique_early_exit && best_ham <= error_recovery_bits {
+                    return (Some((best_id, best_ham, best_rot)), best_ham);
+                }
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let hams = [
+                vgetq_lane_u64::<0>(h01) as usize,
+                vgetq_lane_u64::<1>(h01) as usize,
+                vgetq_lane_u64::<0>(h23) as usize,
+                vgetq_lane_u64::<1>(h23) as usize,
+            ];
+            for (rot, ham) in hams.into_iter().enumerate() {
+                if ham < best_ham {
+                    best_ham = ham;
+                    best_id = id;
+                    best_rot = rot;
+                }
+            }
+            if unique_early_exit && best_ham <= error_recovery_bits {
+                return (Some((best_id, best_ham, best_rot)), best_ham);
+            }
+        }
+    }
+    let accepted = if best_ham <= error_recovery_bits {
+        Some((best_id, best_ham, best_rot))
+    } else {
+        None
+    };
+    (accepted, best_ham)
+}
+
+/// 12-bit bucket CSR index over 36-bit tag codes.
+struct LookupTable12 {
+    offsets: Box<[u16]>,
+    ids: Vec<u16>,
+}
+
+impl LookupTable12 {
+    fn build(codes: &[u64], shift: u32) -> Self {
+        debug_assert!(codes.len() <= u16::MAX as usize);
+        let mut counts = [0u16; 4096];
+        for &code in codes {
+            let key = ((code >> shift) & 0xFFF) as usize;
+            counts[key] += 1;
+        }
+        let mut offsets = vec![0u16; 4097].into_boxed_slice();
+        let mut sum = 0u16;
+        for (bucket, slot) in counts.iter_mut().enumerate() {
+            let count = *slot;
+            offsets[bucket] = sum;
+            // Reuse `counts` as the insertion cursor to avoid a second 8 KiB stack array.
+            *slot = sum;
+            sum += count;
+        }
+        offsets[4096] = sum;
+
+        let mut ids = vec![0u16; codes.len()];
+        for (id, &code) in codes.iter().enumerate() {
+            let key = ((code >> shift) & 0xFFF) as usize;
+            let pos = counts[key] as usize;
+            ids[pos] = id as u16;
+            counts[key] += 1;
+        }
+        Self { offsets, ids }
+    }
+
+    #[inline]
+    fn bucket(&self, key: usize) -> &[u16] {
+        let start = self.offsets[key] as usize;
+        let end = self.offsets[key + 1] as usize;
+        &self.ids[start..end]
+    }
+}
+
+/// Pigeonhole-decoded 12-bit lookup index for Tag36h11 codes.
+///
+/// With `error_recovery_bits <= 1`, any matching code differs from the rotated
+/// observation in at most one bit, so either the low 12 bits or the middle 12
+/// bits must be identical. Querying both buckets yields all candidates and the
+/// exact popcount check preserves the original minimum-Hamming/id/rot order.
+struct TagLookup12 {
+    t0: LookupTable12,
+    t1: LookupTable12,
+    min_same_code_rotation_distance: usize,
+}
+
+/// Shared read-only CSR tables for the fixed Tag36h11 code set.
+static TAG36H11_LOOKUP12: LazyLock<TagLookup12> =
+    LazyLock::new(|| TagLookup12::build(TAG36H11_CODES));
+
+impl TagLookup12 {
+    fn build(codes: &[u64]) -> Self {
+        let mut min_same_code_rotation_distance = usize::MAX;
+        for &code in codes {
+            let r90 = TagFamily::rotate90(code, 6);
+            let r180 = TagFamily::rotate90(r90, 6);
+            let r270 = TagFamily::rotate90(r180, 6);
+            for rotated in [r90, r180, r270] {
+                min_same_code_rotation_distance =
+                    min_same_code_rotation_distance.min((code ^ rotated).count_ones() as usize);
+            }
+        }
+        Self {
+            t0: LookupTable12::build(codes, 0),
+            t1: LookupTable12::build(codes, 12),
+            min_same_code_rotation_distance,
+        }
+    }
+
+    #[inline]
+    fn decode(
+        &self,
+        codes: &[u64],
+        rotations: [u64; 4],
+        error_recovery_bits: usize,
+        min_hamming_distance: usize,
+    ) -> Option<(usize, usize, usize)> {
+        debug_assert!(error_recovery_bits <= 1);
+        // When error-correction balls around every code and rotation are disjoint,
+        // the first hit within `error_recovery_bits` is the unique optimum.
+        let unique_early_exit = min_hamming_distance > 2 * error_recovery_bits
+            && self.min_same_code_rotation_distance >= 12
+            && self.min_same_code_rotation_distance > 2 * error_recovery_bits;
+        let mut best_id = 0usize;
+        let mut best_ham = usize::MAX;
+        let mut best_rot = 0usize;
+        for (rot, &rotated) in rotations.iter().enumerate() {
+            let queries = [
+                (&self.t0, (rotated & 0xFFF) as usize),
+                (&self.t1, ((rotated >> 12) & 0xFFF) as usize),
+            ];
+            for (table, key) in queries {
+                for &id_u16 in table.bucket(key) {
+                    let id = id_u16 as usize;
+                    let ham = (rotated ^ codes[id]).count_ones() as usize;
+                    if ham <= error_recovery_bits {
+                        if unique_early_exit {
+                            return Some((id, ham, rot));
+                        }
+                        if ham < best_ham
+                            || (ham == best_ham
+                                && (id < best_id || (id == best_id && rot < best_rot)))
+                        {
+                            best_ham = ham;
+                            best_id = id;
+                            best_rot = rot;
+                        }
+                    }
+                }
+            }
+        }
+        if best_ham <= error_recovery_bits {
+            Some((best_id, best_ham, best_rot))
+        } else {
+            None
+        }
+    }
+}
+
 impl TagFamily {
     fn new(black_border: usize) -> Self {
+        let bits = 36usize;
+        let min_hamming_distance = 11usize;
+        let error_recovery_bits = 1usize;
+        let codes = TAG36H11_CODES;
+        let lookup12 = if bits == 36
+            && error_recovery_bits <= 1
+            && min_hamming_distance > 2 * error_recovery_bits
+            && codes.len() <= u16::MAX as usize
+        {
+            Some(&*TAG36H11_LOOKUP12)
+        } else {
+            None
+        };
         Self {
-            bits: 36,
+            bits,
             dimension: 6,
-            min_hamming_distance: 11,
-            error_recovery_bits: 1,
-            codes: TAG36H11_CODES,
+            min_hamming_distance,
+            error_recovery_bits,
+            codes,
             black_border,
+            lookup12,
         }
     }
 
@@ -2268,6 +2723,15 @@ impl TagFamily {
         let r180 = Self::rotate90(r90, self.dimension);
         let rotations = [r_code, r90, r180, Self::rotate90(r180, self.dimension)];
 
+        if let Some(lookup) = self.lookup12 {
+            return lookup.decode(
+                self.codes,
+                rotations,
+                self.error_recovery_bits,
+                self.min_hamming_distance,
+            );
+        }
+
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
             // SAFETY: `cfg(all(target_arch = "aarch64", target_feature = "neon"))` statically
@@ -2284,6 +2748,44 @@ impl TagFamily {
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         {
             decode_codes_scalar(
+                self.codes,
+                rotations,
+                self.error_recovery_bits,
+                self.min_hamming_distance,
+            )
+        }
+    }
+
+    /// 主检优先走 12-bit O(1) 查表；仅主检未命中时线性扫描统计学典最小汉明距离。
+    ///
+    /// 返回 `(accepted, best_ham)`：`accepted` 与 `decode` 一致；主检未命中时
+    /// `best_ham` 为候选码字到字典的最小汉明距离，供候选级双线性重读判断是否
+    /// 落在 `2..=4`。主检命中时不触发线性扫描。
+    fn decode_with_nearest(&self, r_code: u64) -> (Option<(usize, usize, usize)>, usize) {
+        if let Some(decoded) = self.decode(r_code) {
+            return (Some(decoded), decoded.1);
+        }
+
+        let r90 = Self::rotate90(r_code, self.dimension);
+        let r180 = Self::rotate90(r90, self.dimension);
+        let rotations = [r_code, r90, r180, Self::rotate90(r180, self.dimension)];
+
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            // SAFETY: `cfg(all(target_arch = "aarch64", target_feature = "neon"))` statically
+            // guarantees NEON is enabled for this compilation target.
+            unsafe {
+                decode_with_nearest_neon(
+                    self.codes,
+                    rotations,
+                    self.error_recovery_bits,
+                    self.min_hamming_distance,
+                )
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            decode_with_nearest_scalar(
                 self.codes,
                 rotations,
                 self.error_recovery_bits,
@@ -2330,8 +2832,9 @@ struct DetectorScratch {
     fim_seg: FloatImage,
     fim_theta: FloatImage,
     fim_mag: FloatImage,
-    filter_tmp: Vec<f32>,
+    gauss_rows: Vec<f32>,
     uf: UnionFindSimple,
+    active_pixels: Vec<u32>,
     tmin: Vec<f32>,
     tmax: Vec<f32>,
     mmin: Vec<f32>,
@@ -2353,8 +2856,9 @@ impl DetectorScratch {
             fim_seg: FloatImage::empty(),
             fim_theta: FloatImage::empty(),
             fim_mag: FloatImage::empty(),
-            filter_tmp: Vec::new(),
+            gauss_rows: Vec::new(),
             uf: UnionFindSimple::new(0),
+            active_pixels: Vec::new(),
             tmin: Vec::new(),
             tmax: Vec::new(),
             mmin: Vec::new(),
@@ -2378,7 +2882,14 @@ impl DetectorScratch {
         // `compute_gradient` overwrites every interior pixel (`1..w-1, 1..h-1`) of `fim_mag`,
         // so only the 1px outer border (or full image when w < 3 || h < 3) needs zeroing.
         self.fim_mag.resize_zero_border(width, height);
-        self.uf.reset(npixels);
+        // Full re-initialization is only needed when the pixel count changes;
+        // otherwise reset the pixels that participated in the previous frame.
+        if self.uf.parent.len() != npixels || self.uf.size.len() != npixels {
+            self.uf.reset(npixels);
+        } else {
+            self.uf.reset_active(&self.active_pixels);
+        }
+        self.active_pixels.clear();
         // `tmin`/`tmax`/`mmin`/`mmax` are initialized per active edge pixel in Step 4
         // before any `merge_edges` access; avoid redundant full-frame zeroing across frames.
         if self.tmin.len() < npixels {
@@ -2401,12 +2912,120 @@ impl DetectorScratch {
     }
 }
 
+/// 在同一 Quad 网格点上用双线性插值重读黑白边灰度模型与 36-bit 数据位。
+///
+/// 返回 `Some(tag_code)` 表示所有数据位均位于图像内；边界观测越界时按主检
+/// 语义跳过。调用方再以 `family.decode` 做严格 `hamming <= 1` 验收。
+fn bilinear_quad_code(img: &FloatImage, quad: &Quad, family: &TagFamily) -> Option<u64> {
+    let dd = 2 * family.black_border + family.dimension;
+    let mut black_model = GrayModel::new();
+    let mut white_model = GrayModel::new();
+    let dd_i32 = dd as i32;
+    for iy in -1..=dd_i32 {
+        let y = (iy as f32 + 0.5) / dd as f32;
+        let y_white = iy == -1 || iy == dd_i32;
+        let y_black = iy == 0 || iy == dd_i32 - 1;
+        for ix in -1..=dd_i32 {
+            let is_white = y_white || ix == -1 || ix == dd_i32;
+            let is_black = !is_white && (y_black || ix == 0 || ix == dd_i32 - 1);
+            if !is_white && !is_black {
+                continue;
+            }
+            let x = (ix as f32 + 0.5) / dd as f32;
+            let (px, py) = quad.interpolate01(x, y);
+            let Some(v) = img.bilinear_get(px, py) else {
+                continue;
+            };
+            if is_white {
+                white_model.add_observation(x, y, v);
+            } else {
+                black_model.add_observation(x, y, v);
+            }
+        }
+    }
+
+    let mut tag_code: u64 = 0;
+    for iy in (0..family.dimension).rev() {
+        let y = (family.black_border as f32 + iy as f32 + 0.5) / dd as f32;
+        for ix in 0..family.dimension {
+            let x = (family.black_border as f32 + ix as f32 + 0.5) / dd as f32;
+            let (px, py) = quad.interpolate01(x, y);
+            let v = img.bilinear_get(px, py)?;
+            let threshold = (black_model.interpolate(x, y) + white_model.interpolate(x, y)) * 0.5;
+            tag_code <<= 1;
+            if v > threshold {
+                tag_code |= 1;
+            }
+        }
+    }
+    Some(tag_code)
+}
+
+/// 将已解码 Quad 按与主检一致的角点排序写入检测列表。
+fn push_decoded_detection(
+    quad: &mut Quad,
+    tag_id: usize,
+    ham_dist: usize,
+    rotation: usize,
+    detections: &mut Vec<TagDetection>,
+) {
+    // C++: rotate homography by `rotation * 90°` CCW, then project (-1,-1)
+    // to find the bottom-left corner of the tag in image space.
+    // R = [[c,-s,0],[s,c,0],[0,0,1]], R*[-1,-1,1]^T = [-c+s, -s-c, 1]^T
+    let angle = rotation as f64 * std::f64::consts::PI / 2.0;
+    let (c, s) = (angle.cos(), angle.sin());
+    let rx = -c + s;
+    let ry = -s - c;
+    quad.homography.compute();
+    let h = quad.homography.get_h();
+    let cxy = quad.homography.get_cxy();
+    let ix = h[0] * rx + h[1] * ry + h[2];
+    let iy = h[3] * rx + h[4] * ry + h[5];
+    let z = h[6] * rx + h[7] * ry + h[8];
+    let bottom_left: (f32, f32) = if z.abs() < 1e-10 {
+        (0.0, 0.0)
+    } else {
+        ((ix / z) as f32 + cxy.0, (iy / z) as f32 + cxy.1)
+    };
+
+    // Find quad corner closest to bottom_left, reorder from there
+    let mut best_rot = 0;
+    let mut best_dist = f32::MAX;
+    for (i, &qp) in quad.quad_points.iter().enumerate() {
+        let d = dist2(bottom_left, qp).sqrt();
+        if d < best_dist {
+            best_dist = d;
+            best_rot = i;
+        }
+    }
+    let mut ordered_corners = [(0.0f32, 0.0f32); 4];
+    for (i, dest) in ordered_corners.iter_mut().enumerate() {
+        *dest = quad.quad_points[(i + best_rot) % 4];
+    }
+
+    let center = quad.interpolate01(0.5, 0.5);
+    detections.push(TagDetection {
+        tag_id: tag_id as i32,
+        corners: [
+            PixelPoint::from(ordered_corners[0]),
+            PixelPoint::from(ordered_corners[1]),
+            PixelPoint::from(ordered_corners[2]),
+            PixelPoint::from(ordered_corners[3]),
+        ],
+        center: PixelPoint::from(center),
+        hamming: ham_dist as u8,
+        perimeter_px: quad.observed_perimeter,
+    });
+}
+
 /// AprilTag2 检测器主结构体
 ///
 /// 封装了 Tag36h11 家族定义和完整的检测流程。
 pub struct AprilTag2Detector {
     family: TagFamily,
     scratch: DetectorScratch,
+    reread_near_miss: bool,
+    last_reread_stats: RereadStats,
 }
 
 impl Default for AprilTag2Detector {
@@ -2421,7 +3040,34 @@ impl AprilTag2Detector {
         Self {
             family: TagFamily::new(1),
             scratch: DetectorScratch::new(),
+            reread_near_miss: false,
+            last_reread_stats: RereadStats::default(),
         }
+    }
+
+    /// 开启或关闭“主检失败候选的双线性重读”（默认关闭）。
+    ///
+    /// 关闭时检测路径保持与原实现逐位一致；开启后主检仍先走 12-bit 查表，
+    /// 仅对主检失败且字典最小汉明距离落在 `2..=4` 的 Quad 用双线性插值重读，
+    /// 并以 `hamming <= 1` 验收后进入既有的角点排序与 Step 9 去重流程。
+    pub fn with_reread_near_miss(mut self, enabled: bool) -> Self {
+        self.reread_near_miss = enabled;
+        self
+    }
+
+    /// 设置是否开启候选级双线性重读（默认 `false`）。
+    pub fn set_reread_near_miss(&mut self, enabled: bool) {
+        self.reread_near_miss = enabled;
+    }
+
+    /// 当前是否开启候选级双线性重读。
+    pub fn reread_near_miss(&self) -> bool {
+        self.reread_near_miss
+    }
+
+    /// 最近一次检测的重读触发与救回统计。
+    pub fn last_reread_stats(&self) -> RereadStats {
+        self.last_reread_stats
     }
 
     /// 在灰度图像上检测 AprilTag（新 API）
@@ -2499,6 +3145,9 @@ impl AprilTag2Detector {
         }
         let family = &self.family;
         let scratch = &mut self.scratch;
+        let reread_near_miss = self.reread_near_miss;
+        let mut reread_candidates = 0usize;
+        let mut reread_recovered = 0usize;
         scratch.prepare(width, height);
 
         // Step 1: Convert to FloatImage (normalized grayscale)
@@ -2513,13 +3162,17 @@ impl AprilTag2Detector {
             &scratch.fim_orig,
             &mut scratch.fim_seg,
             SEG_GAUSSIAN_KERNEL_3,
-            &mut scratch.filter_tmp,
+            &mut scratch.gauss_rows,
         );
 
         // Step 3: Compute gradient (theta + magnitude) from segmentation image
         let w = scratch.fim_seg.width();
         let h = scratch.fim_seg.height();
-        compute_gradient(&scratch.fim_seg, &mut scratch.fim_mag, &mut scratch.fim_theta);
+        compute_gradient(
+            &scratch.fim_seg,
+            &mut scratch.fim_mag,
+            &mut scratch.fim_theta,
+        );
 
         // Step 4: Union-Find edge extraction
         for y in 0..h.saturating_sub(1) {
@@ -2529,6 +3182,7 @@ impl AprilTag2Detector {
                     continue;
                 }
                 let idx = y * w + x;
+                scratch.active_pixels.push(idx as u32);
                 scratch.mmax[idx] = mag0;
                 scratch.mmin[idx] = mag0;
                 let theta0 = scratch.fim_theta.get(x, y);
@@ -2558,30 +3212,30 @@ impl AprilTag2Detector {
 
         // Step 5: Collect cluster statistics
         let min_seg_size = 4u32; // matches C++ Segment::minimumSegmentSize = 4
-        for y in 0..h.saturating_sub(1) {
-            let row_off = y * w;
-            for x in 0..w.saturating_sub(1) {
-                let idx = (row_off + x) as u32;
-                if scratch.uf.parent[idx as usize] == idx
-                    && scratch.uf.size[idx as usize] < min_seg_size
-                {
-                    continue;
-                }
-                let rep = scratch.uf.get_representative(idx);
-                let size = scratch.uf.get_set_size(rep);
-                if size < min_seg_size {
-                    continue;
-                }
-                scratch.clusters.push(
-                    rep,
-                    size as usize,
-                    XYWeight {
-                        x: x as f32,
-                        y: y as f32,
-                        w: scratch.fim_mag.get(x, y),
-                    },
-                );
+        // Active pixels were pushed in raster (y, x) order during Step 4. Every
+        // pixel not listed here never reached `Edge::MIN_MAG`, was never linked
+        // by an edge, and keeps the identity union-find state that Step 5 skipped.
+        for &idx_u32 in &scratch.active_pixels {
+            let idx = idx_u32 as usize;
+            if scratch.uf.parent[idx] == idx_u32 && scratch.uf.size[idx] < min_seg_size {
+                continue;
             }
+            let rep = scratch.uf.get_representative(idx_u32);
+            let size = scratch.uf.get_set_size(rep);
+            if size < min_seg_size {
+                continue;
+            }
+            let x = idx % w;
+            let y = idx / w;
+            scratch.clusters.push(
+                rep,
+                size as usize,
+                XYWeight {
+                    x: x as f32,
+                    y: y as f32,
+                    w: scratch.fim_mag.data[idx],
+                },
+            );
         }
 
         // Step 6: Fit line segments to clusters
@@ -2630,7 +3284,9 @@ impl AprilTag2Detector {
 
         // Step 7: Chain segments via Gridder, search for 4-segment loops
         let grid_size = 10;
-        scratch.gridder.reset(w, h, grid_size);
+        scratch
+            .gridder
+            .reset(w, h, grid_size, scratch.segments.len());
         for (i, seg) in scratch.segments.iter().enumerate() {
             scratch.gridder.add(seg.x0, seg.y0, i);
         }
@@ -2757,58 +3413,30 @@ impl AprilTag2Detector {
                 continue;
             }
 
-            // Decode
-            if let Some((tag_id, ham_dist, rotation)) = family.decode(tag_code)
-                && ham_dist <= family.error_recovery_bits
-            {
-                // C++: rotate homography by `rotation * 90°` CCW, then project (-1,-1)
-                // to find the bottom-left corner of the tag in image space.
-                // R = [[c,-s,0],[s,c,0],[0,0,1]], R*[-1,-1,1]^T = [-c+s, -s-c, 1]^T
-                let angle = rotation as f64 * std::f64::consts::PI / 2.0;
-                let (c, s) = (angle.cos(), angle.sin());
-                let rx = -c + s;
-                let ry = -s - c;
-                quad.homography.compute();
-                let h = quad.homography.get_h();
-                let cxy = quad.homography.get_cxy();
-                let ix = h[0] * rx + h[1] * ry + h[2];
-                let iy = h[3] * rx + h[4] * ry + h[5];
-                let z = h[6] * rx + h[7] * ry + h[8];
-                let bottom_left: (f32, f32) = if z.abs() < 1e-10 {
-                    (0.0, 0.0)
-                } else {
-                    ((ix / z) as f32 + cxy.0, (iy / z) as f32 + cxy.1)
-                };
-
-                // Find quad corner closest to bottom_left, reorder from there
-                let mut best_rot = 0;
-                let mut best_dist = f32::MAX;
-                for (i, &qp) in quad.quad_points.iter().enumerate() {
-                    let d = dist2(bottom_left, qp).sqrt();
-                    if d < best_dist {
-                        best_dist = d;
-                        best_rot = i;
+            // Decode（主检优先走 12-bit 查表；可选候选级双线性重读仅在主检未命中时触发）
+            let decoded = if reread_near_miss {
+                let (accepted, best_ham) = family.decode_with_nearest(tag_code);
+                match accepted {
+                    Some(decoded) => Some(decoded),
+                    None if (2..=4).contains(&best_ham) => {
+                        reread_candidates += 1;
+                        match bilinear_quad_code(&scratch.fim_orig, quad, family)
+                            .and_then(|code| family.decode(code))
+                        {
+                            Some(decoded) => {
+                                reread_recovered += 1;
+                                Some(decoded)
+                            }
+                            None => None,
+                        }
                     }
+                    None => None,
                 }
-                let mut ordered_corners = [(0.0f32, 0.0f32); 4];
-                for (i, dest) in ordered_corners.iter_mut().enumerate() {
-                    *dest = quad.quad_points[(i + best_rot) % 4];
-                }
-
-                let center = quad.interpolate01(0.5, 0.5);
-                let det = TagDetection {
-                    tag_id: tag_id as i32,
-                    corners: [
-                        PixelPoint::from(ordered_corners[0]),
-                        PixelPoint::from(ordered_corners[1]),
-                        PixelPoint::from(ordered_corners[2]),
-                        PixelPoint::from(ordered_corners[3]),
-                    ],
-                    center: PixelPoint::from(center),
-                    hamming: ham_dist as u8,
-                    perimeter_px: quad.observed_perimeter,
-                };
-                scratch.detections.push(det);
+            } else {
+                family.decode(tag_code)
+            };
+            if let Some((tag_id, ham_dist, rotation)) = decoded {
+                push_decoded_detection(quad, tag_id, ham_dist, rotation, &mut scratch.detections);
             }
         }
 
@@ -2852,6 +3480,10 @@ impl AprilTag2Detector {
         }
 
         scratch.final_detections.sort_by_key(|d| d.tag_id);
+        self.last_reread_stats = RereadStats {
+            candidates: reread_candidates,
+            recovered: reread_recovered,
+        };
         scratch.final_detections.clone()
     }
 }
@@ -3034,6 +3666,242 @@ mod tests {
         assert_eq!(uf2.get_set_size(rb), 4);
     }
 
+    struct ReferenceGridder {
+        cells: Vec<Vec<usize>>,
+        n_cells_x: usize,
+        n_cells_y: usize,
+        cell_size: f32,
+    }
+
+    impl ReferenceGridder {
+        fn new() -> Self {
+            Self {
+                cells: Vec::new(),
+                n_cells_x: 0,
+                n_cells_y: 0,
+                cell_size: 1.0,
+            }
+        }
+
+        fn reset(&mut self, width: usize, height: usize, cell_size: usize) {
+            let cell_size = cell_size as f32;
+            let n_cells_x = (width as f32 / cell_size + 1.0) as usize;
+            let n_cells_y = (height as f32 / cell_size + 1.0) as usize;
+            self.cells = vec![Vec::new(); n_cells_x * n_cells_y];
+            self.n_cells_x = n_cells_x;
+            self.n_cells_y = n_cells_y;
+            self.cell_size = cell_size;
+        }
+
+        fn add(&mut self, x: f32, y: f32, seg_idx: usize) {
+            let cx = (x / self.cell_size) as usize;
+            let cy = (y / self.cell_size) as usize;
+            if cx >= self.n_cells_x || cy >= self.n_cells_y {
+                return;
+            }
+            self.cells[cy * self.n_cells_x + cx].push(seg_idx);
+        }
+
+        fn find(&self, x: f32, y: f32, radius: f32) -> Vec<usize> {
+            let r = radius.max(1.0);
+            let n_cells_x = self.n_cells_x as isize;
+            let n_cells_y = self.n_cells_y as isize;
+            let mut cx_min = ((x - r) / self.cell_size) as isize;
+            let mut cx_max = ((x + r) / self.cell_size) as isize;
+            let mut cy_min = ((y - r) / self.cell_size) as isize;
+            let mut cy_max = ((y + r) / self.cell_size) as isize;
+            cx_min = cx_min.max(0).min(n_cells_x - 1);
+            cx_max = cx_max.max(0).min(n_cells_x - 1);
+            cy_min = cy_min.max(0).min(n_cells_y - 1);
+            cy_max = cy_max.max(0).min(n_cells_y - 1);
+            let mut out = Vec::new();
+            for cy in cy_min..=cy_max {
+                for cx in cx_min..=cx_max {
+                    let cell = &self.cells[cy as usize * self.n_cells_x + cx as usize];
+                    out.extend(cell.iter().rev().copied());
+                }
+            }
+            out
+        }
+    }
+
+    fn gridder_find(gridder: &Gridder, x: f32, y: f32, radius: f32) -> Vec<usize> {
+        let mut out = Vec::new();
+        gridder.find(x, y, radius, |idx| out.push(idx));
+        out
+    }
+
+    fn assert_gridder_matches_reference(
+        gridder: &Gridder,
+        reference: &ReferenceGridder,
+        queries: &[(f32, f32, f32)],
+    ) {
+        for &(x, y, radius) in queries {
+            assert_eq!(
+                gridder_find(gridder, x, y, radius),
+                reference.find(x, y, radius),
+                "gridder mismatch for query ({x}, {y}, {radius})"
+            );
+        }
+    }
+
+    #[test]
+    fn gridder_matches_reference_order_and_reuse() {
+        let mut gridder = Gridder::new();
+        let mut reference = ReferenceGridder::new();
+        let queries = [
+            (-100.0, -100.0, 1000.0),
+            (0.0, 0.0, 1.0),
+            (5.0, 5.0, 1.0),
+            (15.0, 25.0, 12.0),
+            (f32::NAN, f32::NAN, 1.0),
+            (f32::NAN, 5.0, f32::NAN),
+            (-5.0, -5.0, 1.0),
+            (1.0e9, 1.0e9, 1.0e9),
+        ];
+
+        // Same bucket insertion yields LIFO order [3, 2, 1, 0].
+        gridder.reset(100, 100, 10, 4);
+        reference.reset(100, 100, 10);
+        for idx in 0..4 {
+            gridder.add(5.0, 5.0, idx);
+            reference.add(5.0, 5.0, idx);
+        }
+        assert_eq!(gridder_find(&gridder, 5.0, 5.0, 1.0), vec![3, 2, 1, 0]);
+        assert_gridder_matches_reference(&gridder, &reference, &queries);
+
+        // Cross-cell traversal preserves (cy, cx, bucket-LIFO) order.
+        gridder.reset(100, 100, 10, 12);
+        reference.reset(100, 100, 10);
+        let points = [
+            (15.0, 15.0),
+            (5.0, 15.0),
+            (15.0, 5.0),
+            (25.0, 25.0),
+            (5.0, 5.0),
+            (15.0, 15.0),
+            (5.0, 5.0),
+            (25.0, 5.0),
+            (35.0, 5.0),
+            (45.0, 5.0),
+            (55.0, 5.0),
+            (65.0, 5.0),
+        ];
+        for (idx, &(x, y)) in points.iter().enumerate() {
+            gridder.add(x, y, idx);
+            reference.add(x, y, idx);
+        }
+        assert_eq!(
+            gridder_find(&gridder, 50.0, 50.0, 1000.0),
+            vec![6, 4, 2, 7, 8, 9, 10, 11, 1, 5, 0, 3]
+        );
+        assert_gridder_matches_reference(&gridder, &reference, &queries);
+
+        // Same-size repeated reset clears every previously non-empty bucket.
+        gridder.reset(100, 100, 10, 12);
+        reference.reset(100, 100, 10);
+        assert!(gridder_find(&gridder, 5.0, 5.0, 1000.0).is_empty());
+        assert_gridder_matches_reference(&gridder, &reference, &queries);
+        gridder.add(5.0, 5.0, 1);
+        reference.add(5.0, 5.0, 1);
+        assert_eq!(gridder_find(&gridder, 5.0, 5.0, 1.0), vec![1]);
+
+        // 10x20 -> 20x10 keeps the same cell count but changes the layout.
+        gridder.reset(100, 200, 10, 6);
+        reference.reset(100, 200, 10);
+        let layout_a = [
+            (5.0, 5.0),
+            (15.0, 15.0),
+            (95.0, 195.0),
+            (5.0, 195.0),
+            (95.0, 5.0),
+            (15.0, 15.0),
+        ];
+        for (idx, &(x, y)) in layout_a.iter().enumerate() {
+            gridder.add(x, y, idx);
+            reference.add(x, y, idx);
+        }
+        assert_gridder_matches_reference(&gridder, &reference, &queries);
+        gridder.reset(200, 100, 10, 5);
+        reference.reset(200, 100, 10);
+        assert!(gridder_find(&gridder, 5.0, 5.0, 1000.0).is_empty());
+        let layout_b = [
+            (5.0, 5.0),
+            (15.0, 15.0),
+            (195.0, 95.0),
+            (5.0, 95.0),
+            (195.0, 5.0),
+        ];
+        for (idx, &(x, y)) in layout_b.iter().enumerate() {
+            gridder.add(x, y, idx);
+            reference.add(x, y, idx);
+        }
+        assert_gridder_matches_reference(&gridder, &reference, &queries);
+
+        // Large -> small -> large reuse leaves no stale head/next reachable.
+        gridder.reset(1000, 1000, 10, 20);
+        reference.reset(1000, 1000, 10);
+        for idx in 0..20 {
+            let x = (idx * 37) as f32;
+            let y = (idx * 53) as f32;
+            gridder.add(x, y, idx);
+            reference.add(x, y, idx);
+        }
+        assert_gridder_matches_reference(&gridder, &reference, &queries);
+        gridder.reset(30, 20, 10, 5);
+        reference.reset(30, 20, 10);
+        assert!(gridder_find(&gridder, 10.0, 10.0, 1000.0).is_empty());
+        for idx in 0..5 {
+            let x = 5.0 + idx as f32;
+            gridder.add(x, 5.0, idx);
+            reference.add(x, 5.0, idx);
+        }
+        assert_gridder_matches_reference(&gridder, &reference, &queries);
+        gridder.reset(1000, 1000, 10, 20);
+        reference.reset(1000, 1000, 10);
+        assert!(gridder_find(&gridder, 10.0, 10.0, 1000.0).is_empty());
+        for idx in 0..20 {
+            let x = (idx * 29) as f32;
+            let y = (idx * 41) as f32;
+            gridder.add(x, y, idx);
+            reference.add(x, y, idx);
+        }
+        assert_gridder_matches_reference(&gridder, &reference, &queries);
+
+        // Negative, NaN, and out-of-range coordinates match the reference semantics.
+        gridder.reset(100, 100, 10, 8);
+        reference.reset(100, 100, 10);
+        let invalid_points = [
+            (-5.0, -5.0),
+            (f32::NAN, 5.0),
+            (5.0, f32::NAN),
+            (f32::INFINITY, 5.0),
+            (5.0, f32::INFINITY),
+            (100.0, 5.0),
+            (105.0, 5.0),
+            (110.0, 5.0),
+        ];
+        for (idx, &(x, y)) in invalid_points.iter().enumerate() {
+            gridder.add(x, y, idx);
+            reference.add(x, y, idx);
+        }
+        assert_gridder_matches_reference(&gridder, &reference, &queries);
+        assert_eq!(
+            gridder_find(&gridder, -5.0, -5.0, 1.0),
+            reference.find(-5.0, -5.0, 1.0)
+        );
+
+        // Empty segment set must never invoke the callback.
+        gridder.reset(100, 100, 10, 0);
+        reference.reset(100, 100, 10);
+        for &(x, y, radius) in &queries {
+            let mut calls = 0usize;
+            gridder.find(x, y, radius, |_| calls += 1);
+            assert_eq!(calls, 0);
+            assert!(reference.find(x, y, radius).is_empty());
+        }
+    }
+
     #[test]
     fn detect_on_gray_short_buffer_does_not_touch_fim_orig() {
         let mut detector = AprilTag2Detector::new();
@@ -3052,7 +3920,11 @@ mod tests {
 
         // Short by 1 byte, missing last row, empty slice, zero dims, multiplication overflow
         assert!(detector.detect_on_gray(&img[..w * h - 1], w, h).is_empty());
-        assert!(detector.detect_on_gray(&img[..w * (h - 1)], w, h).is_empty());
+        assert!(
+            detector
+                .detect_on_gray(&img[..w * (h - 1)], w, h)
+                .is_empty()
+        );
         assert!(detector.detect_on_gray(&[], w, h).is_empty());
         assert!(detector.detect_on_gray(&img, 0, h).is_empty());
         assert!(detector.detect_on_gray(&img, w, 0).is_empty());
@@ -3067,6 +3939,419 @@ mod tests {
             .map(|v| v.to_bits())
             .collect();
         assert_eq!(saved_orig, after_orig);
+    }
+
+    fn assert_detections_bit_exact(a: &[TagDetection], b: &[TagDetection]) {
+        assert_eq!(a.len(), b.len());
+        for (da, db) in a.iter().zip(b.iter()) {
+            assert_eq!(da.tag_id, db.tag_id);
+            assert_eq!(da.hamming, db.hamming);
+            assert_eq!(da.center.x.to_bits(), db.center.x.to_bits());
+            assert_eq!(da.center.y.to_bits(), db.center.y.to_bits());
+            assert_eq!(da.perimeter_px.to_bits(), db.perimeter_px.to_bits());
+            for i in 0..4 {
+                assert_eq!(da.corners[i].x.to_bits(), db.corners[i].x.to_bits());
+                assert_eq!(da.corners[i].y.to_bits(), db.corners[i].y.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_union_find_reset_matches_cold_across_reused_sizes() {
+        let mut detector = AprilTag2Detector::new();
+        let sizes = [
+            (1usize, 1usize),
+            (2, 2),
+            (2, 17),
+            (17, 2),
+            (3, 3),
+            (31, 23),
+            (31, 23),
+            (192, 128),
+            (128, 192),
+            (31, 23),
+            (192, 128),
+        ];
+        for (frame_idx, (w, h)) in sizes.into_iter().enumerate() {
+            let img: Vec<u8> = (0..w * h)
+                .map(|i| ((i * 73 + frame_idx * 37 + 19) & 0xff) as u8)
+                .collect();
+            let reused = detector.detect_on_gray(&img, w, h);
+            let cold = AprilTag2Detector::new().detect_on_gray(&img, w, h);
+            assert_detections_bit_exact(&reused, &cold);
+
+            // Every node outside the current active set must keep identity state.
+            let active = &detector.scratch.active_pixels;
+            let mut is_active = vec![false; w * h];
+            for &idx in active {
+                is_active[idx as usize] = true;
+            }
+            for (i, &a) in is_active.iter().enumerate() {
+                if !a {
+                    assert_eq!(detector.scratch.uf.parent[i], i as u32);
+                    assert_eq!(detector.scratch.uf.size[i], 1);
+                }
+            }
+        }
+
+        // Black frame after a high-contrast striped frame must not inherit stale union-find links.
+        let (w, h) = (192usize, 128usize);
+        let mut detector = AprilTag2Detector::new();
+        let stripe_width = 12usize;
+        let textured: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let x = i % w;
+                if (x / stripe_width).is_multiple_of(2) {
+                    20
+                } else {
+                    235
+                }
+            })
+            .collect();
+        let textured_detections = detector.detect_on_gray(&textured, w, h);
+        assert_eq!(
+            textured_detections,
+            AprilTag2Detector::new().detect_on_gray(&textured, w, h)
+        );
+        assert!(!detector.scratch.active_pixels.is_empty());
+        assert!(detector.scratch.uf.size.iter().any(|&s| s >= 4));
+
+        let black = vec![0u8; w * h];
+        assert!(detector.detect_on_gray(&black, w, h).is_empty());
+        assert!(detector.scratch.active_pixels.is_empty());
+        for (i, (&parent, &size)) in detector
+            .scratch
+            .uf
+            .parent
+            .iter()
+            .zip(detector.scratch.uf.size.iter())
+            .enumerate()
+        {
+            assert_eq!(parent, i as u32, "stale parent at {i}");
+            assert_eq!(size, 1, "stale size at {i}");
+        }
+        assert_eq!(
+            detector.detect_on_gray(&black, w, h),
+            AprilTag2Detector::new().detect_on_gray(&black, w, h)
+        );
+    }
+
+    #[test]
+    fn filter_gaussian_3x3_streaming_matches_two_pass_scalar_bit_exact() {
+        let mut seed = 0x51ed_270bu32;
+        for w in [1usize, 2, 3, 4, 5, 7, 16, 1919] {
+            for h in [1usize, 2, 3, 4, 5] {
+                let mut src = FloatImage::empty();
+                src.resize(w, h);
+                for v in &mut src.data {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *v = ((seed >> 24) as u8) as f32 / 255.0;
+                }
+
+                // Reference: full horizontal pass over the frame, then scalar vertical pass.
+                let mut tmp = vec![0.0f32; w * h];
+                for y in 0..h {
+                    let row = &mut tmp[y * w..(y + 1) * w];
+                    if w < 3 {
+                        convolve_horiz_3_small_row(
+                            &src.data[y * w..(y + 1) * w],
+                            row,
+                            SEG_GAUSSIAN_KERNEL_3,
+                        );
+                    } else {
+                        convolve_horiz_3_row_scalar(
+                            &src.data[y * w..(y + 1) * w],
+                            row,
+                            SEG_GAUSSIAN_KERNEL_3,
+                        );
+                    }
+                }
+                let mut expected = FloatImage::empty();
+                expected.resize(w, h);
+                for y in 0..h {
+                    let sy0 = y.saturating_sub(1) * w;
+                    let sy1 = y * w;
+                    let sy2 = (y + 1).min(h - 1) * w;
+                    convolve_vert_3_row_scalar(
+                        &tmp[sy0..sy0 + w],
+                        &tmp[sy1..sy1 + w],
+                        &tmp[sy2..sy2 + w],
+                        &mut expected.data[sy1..sy1 + w],
+                        SEG_GAUSSIAN_KERNEL_3,
+                    );
+                }
+
+                let mut dst = FloatImage::empty();
+                let mut ring_rows = Vec::new();
+                filter_gaussian_3x3(&src, &mut dst, SEG_GAUSSIAN_KERNEL_3, &mut ring_rows);
+                assert_eq!(dst.data.len(), expected.data.len());
+                for (i, (a, b)) in dst.data.iter().zip(expected.data.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "streaming gaussian mismatch at w={w} h={h} idx={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_vert_gaussian_matches_scalar_bit_exact() {
+        let mut seed = 0x9e37_79b9u32;
+        for w in [1usize, 2, 3, 4, 5, 7, 16, 1919] {
+            // Direct row-level vertical kernel comparison, including negative values.
+            let mut rows = [vec![0.0f32; w], vec![0.0f32; w], vec![0.0f32; w]];
+            for row in &mut rows {
+                for v in row.iter_mut() {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let unit = ((seed >> 24) as u8) as f32 / 255.0;
+                    *v = unit - 0.5;
+                }
+            }
+            let mut out_scalar = vec![0.0f32; w];
+            let mut out_neon = vec![0.0f32; w];
+            convolve_vert_3_row_scalar(
+                &rows[0],
+                &rows[1],
+                &rows[2],
+                &mut out_scalar,
+                SEG_GAUSSIAN_KERNEL_3,
+            );
+            // SAFETY: Test is gated by `cfg(all(target_arch = "aarch64", target_feature = "neon"))`.
+            unsafe {
+                convolve_vert_3_neon(
+                    &rows[0],
+                    &rows[1],
+                    &rows[2],
+                    &mut out_neon,
+                    SEG_GAUSSIAN_KERNEL_3,
+                );
+            }
+            for i in 0..w {
+                assert_eq!(
+                    out_scalar[i].to_bits(),
+                    out_neon[i].to_bits(),
+                    "vert gaussian mismatch at w={w} idx={i}"
+                );
+            }
+
+            // Full streaming filter vs scalar two-pass reference for heights 1..5.
+            for h in [1usize, 2, 3, 4, 5] {
+                let mut src = FloatImage::empty();
+                src.resize(w, h);
+                for v in &mut src.data {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *v = ((seed >> 24) as u8) as f32 / 255.0;
+                }
+                let mut tmp = vec![0.0f32; w * h];
+                for y in 0..h {
+                    let row = &mut tmp[y * w..(y + 1) * w];
+                    if w < 3 {
+                        convolve_horiz_3_small_row(
+                            &src.data[y * w..(y + 1) * w],
+                            row,
+                            SEG_GAUSSIAN_KERNEL_3,
+                        );
+                    } else {
+                        convolve_horiz_3_row_scalar(
+                            &src.data[y * w..(y + 1) * w],
+                            row,
+                            SEG_GAUSSIAN_KERNEL_3,
+                        );
+                    }
+                }
+                let mut expected = FloatImage::empty();
+                expected.resize(w, h);
+                for y in 0..h {
+                    let sy0 = y.saturating_sub(1) * w;
+                    let sy1 = y * w;
+                    let sy2 = (y + 1).min(h - 1) * w;
+                    convolve_vert_3_row_scalar(
+                        &tmp[sy0..sy0 + w],
+                        &tmp[sy1..sy1 + w],
+                        &tmp[sy2..sy2 + w],
+                        &mut expected.data[sy1..sy1 + w],
+                        SEG_GAUSSIAN_KERNEL_3,
+                    );
+                }
+                let mut dst = FloatImage::empty();
+                let mut ring_rows = Vec::new();
+                filter_gaussian_3x3(&src, &mut dst, SEG_GAUSSIAN_KERNEL_3, &mut ring_rows);
+                for (i, (a, b)) in dst.data.iter().zip(expected.data.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "neon streaming gaussian mismatch at w={w} h={h} idx={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_decode_matches_scalar_exhaustive() {
+        let lookup = &*TAG36H11_LOOKUP12;
+        let check = |r_code: u64| {
+            let r90 = TagFamily::rotate90(r_code, 6);
+            let r180 = TagFamily::rotate90(r90, 6);
+            let rots = [r_code, r90, r180, TagFamily::rotate90(r180, 6)];
+            let scalar = decode_codes_scalar(TAG36H11_CODES, rots, 1, 11);
+            let via_lookup = lookup.decode(TAG36H11_CODES, rots, 1, 11);
+            assert_eq!(
+                scalar, via_lookup,
+                "lookup decode mismatch for r_code=0x{r_code:09x}"
+            );
+        };
+
+        // Every code, every rotation, exact plus all 36 single-bit flips:
+        // 587 * 4 * 37 = 86,876 patterns.
+        let mut checked = 0usize;
+        for &code in TAG36H11_CODES {
+            let mut base = code;
+            for _rot in 0..4 {
+                check(base);
+                for bit in 0..36 {
+                    check(base ^ (1u64 << bit));
+                }
+                base = TagFamily::rotate90(base, 6);
+                checked += 37;
+            }
+        }
+        assert_eq!(checked, 587 * 4 * 37);
+
+        // Deterministic pseudo-random 36-bit noise codes.
+        let mut state = 0xdead_beef_cafe_babe_u64;
+        for _ in 0..100_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            check(state & ((1u64 << 36) - 1));
+        }
+
+        // Error-free (0 bit) recovery on exact codes.
+        for &code in TAG36H11_CODES {
+            let r90 = TagFamily::rotate90(code, 6);
+            let r180 = TagFamily::rotate90(r90, 6);
+            let rots = [code, r90, r180, TagFamily::rotate90(r180, 6)];
+            assert_eq!(
+                lookup.decode(TAG36H11_CODES, rots, 0, 11),
+                decode_codes_scalar(TAG36H11_CODES, rots, 0, 11)
+            );
+        }
+    }
+
+    #[test]
+    fn tag36h11_rotation_min_hamming_distances() {
+        let code_rotations = |code: u64| {
+            let r90 = TagFamily::rotate90(code, 6);
+            let r180 = TagFamily::rotate90(r90, 6);
+            let r270 = TagFamily::rotate90(r180, 6);
+            [code, r90, r180, r270]
+        };
+
+        let mut min_same_code_rotation = usize::MAX;
+        for &code in TAG36H11_CODES {
+            let rots = code_rotations(code);
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    let dist = (rots[i] ^ rots[j]).count_ones() as usize;
+                    min_same_code_rotation = min_same_code_rotation.min(dist);
+                }
+            }
+        }
+
+        let rotated_sets: Vec<[u64; 4]> = TAG36H11_CODES
+            .iter()
+            .map(|&code| code_rotations(code))
+            .collect();
+        let mut min_cross_code_rotation = usize::MAX;
+        for (i, ri) in rotated_sets.iter().enumerate() {
+            for rj in rotated_sets.iter().skip(i + 1) {
+                for &a in ri {
+                    for &b in rj {
+                        let dist = (a ^ b).count_ones() as usize;
+                        min_cross_code_rotation = min_cross_code_rotation.min(dist);
+                    }
+                }
+            }
+        }
+
+        assert!(
+            min_same_code_rotation >= 12,
+            "same-code rotation distance dropped to {min_same_code_rotation}"
+        );
+        assert!(
+            min_cross_code_rotation >= 11,
+            "cross-code rotation distance dropped to {min_cross_code_rotation}"
+        );
+        assert_eq!(
+            TAG36H11_LOOKUP12.min_same_code_rotation_distance,
+            min_same_code_rotation
+        );
+    }
+
+    #[test]
+    fn nearest_decode_scalar_matches_accepted_decode_and_reports_distance() {
+        let code = TAG36H11_CODES[42];
+        let r90 = TagFamily::rotate90(code, 6);
+        let r180 = TagFamily::rotate90(r90, 6);
+        let rotations = [code, r90, r180, TagFamily::rotate90(r180, 6)];
+        let (accepted, best_ham) = decode_with_nearest_scalar(TAG36H11_CODES, rotations, 1, 11);
+        assert_eq!(accepted, Some((42, 0, 0)));
+        assert_eq!(best_ham, 0);
+
+        let corrupted = code ^ (1u64 << 3) ^ (1u64 << 7) ^ (1u64 << 11);
+        let r90 = TagFamily::rotate90(corrupted, 6);
+        let r180 = TagFamily::rotate90(r90, 6);
+        let rotations = [corrupted, r90, r180, TagFamily::rotate90(r180, 6)];
+        let (accepted, best_ham) = decode_with_nearest_scalar(TAG36H11_CODES, rotations, 1, 11);
+        assert_eq!(accepted, None);
+        assert_eq!(best_ham, 3);
+    }
+
+    #[test]
+    fn family_decode_with_nearest_uses_lookup_then_reports_miss_distance() {
+        let family = TagFamily::new(1);
+        assert!(family.lookup12.is_some());
+
+        let code = TAG36H11_CODES[42];
+        assert_eq!(family.decode_with_nearest(code), (Some((42, 0, 0)), 0));
+
+        let one_bit = code ^ (1u64 << 5);
+        assert_eq!(family.decode_with_nearest(one_bit), (Some((42, 1, 0)), 1));
+
+        let corrupted = code ^ (1u64 << 3) ^ (1u64 << 7) ^ (1u64 << 11);
+        assert_eq!(family.decode_with_nearest(corrupted), (None, 3));
+
+        assert_eq!(tag36h11_code(42), Some(code));
+        assert_eq!(tag36h11_code(587), None);
+        assert_eq!(tag36h11_code(-1), None);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn neon_decode_with_nearest_matches_scalar() {
+        let check = |r_code: u64| {
+            let r90 = TagFamily::rotate90(r_code, 6);
+            let r180 = TagFamily::rotate90(r90, 6);
+            let rotations = [r_code, r90, r180, TagFamily::rotate90(r180, 6)];
+            let scalar = decode_with_nearest_scalar(TAG36H11_CODES, rotations, 1, 11);
+            // SAFETY: Test is gated by `cfg(all(target_arch = "aarch64", target_feature = "neon"))`.
+            let neon = unsafe { decode_with_nearest_neon(TAG36H11_CODES, rotations, 1, 11) };
+            assert_eq!(scalar, neon, "nearest decode mismatch for 0x{r_code:09x}");
+        };
+        check(TAG36H11_CODES[42]);
+        check(TAG36H11_CODES[42] ^ (1u64 << 5));
+        check(TAG36H11_CODES[42] ^ (1u64 << 3) ^ (1u64 << 7) ^ (1u64 << 11));
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        for _ in 0..64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            check(state & ((1u64 << 36) - 1));
+        }
     }
 
     #[test]

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-rc.3]
+
+### Added
+- Opt-in candidate-level bilinear re-read: `AprilTag2Detector::with_reread_near_miss(true)` / `set_reread_near_miss(true)` (default `false` keeps the existing detection path bit-exact). The primary decode still uses the 12-bit lookup index; only when it misses is the dictionary minimum Hamming distance scanned, and candidates at distance `2..=4` are re-sampled with bilinear interpolation on the same quad grid and accepted only with Hamming distance `<= 1`; accepted detections share the existing corner ordering and step-9 deduplication. `last_reread_stats()` returns `RereadStats` with triggered/recovered counts.
+- `tag36h11_code(tag_id)` returns the Tag36h11 36-bit code for verification and rendering tools.
+
+### Changed
+- Add sparse union-find reset using the previous frame's active pixel list and collect clusters from that list directly.
+- Replace the `Gridder` cell vectors with a flat intrusive chained index and dirty-cell reset, preserving per-cell LIFO traversal order.
+- Stream the 3-tap Gaussian filter through a 3-row ring buffer and add a bit-exact ARM64 NEON vertical kernel.
+- Add a shared `LazyLock` 12-bit pigeonhole CSR lookup index (`TagLookup12`) over the 587 Tag36h11 codes for O(1) candidate retrieval with exact popcount validation; the linear NEON/scalar decoders remain as fallback.
+
 ## [0.2.0-rc.2]
 
 ### Changed

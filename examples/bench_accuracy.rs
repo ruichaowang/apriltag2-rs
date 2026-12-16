@@ -205,7 +205,8 @@ fn run_suite(fixtures: &LoadedFixtures) -> RunData {
         cases.insert(format!("tag/{name}"), dets);
     }
 
-    let mosaic_dets = detector.detect_on_gray(&fixtures.mosaic.0, fixtures.mosaic.1, fixtures.mosaic.2);
+    let mosaic_dets =
+        detector.detect_on_gray(&fixtures.mosaic.0, fixtures.mosaic.1, fixtures.mosaic.2);
     cases.insert("mosaic_5x".to_string(), mosaic_dets);
 
     let (ref s_buf, sw, sh) = fixtures.stride_151;

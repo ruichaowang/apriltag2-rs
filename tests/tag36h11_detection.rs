@@ -2,7 +2,7 @@
 // https://github.com/AprilRobotics/apriltag-imgs
 #![allow(clippy::expect_used)]
 
-use apriltag2_rs::AprilTag2Detector;
+use apriltag2_rs::{AprilTag2Detector, GrayImageView};
 use std::path::PathBuf;
 
 /// Convert an image to row-major grayscale buffer.
@@ -229,10 +229,7 @@ fn gray_image_view_respects_row_stride() {
     }
 }
 
-fn assert_detections_bit_exact(
-    a: &[apriltag2_rs::TagDetection],
-    b: &[apriltag2_rs::TagDetection],
-) {
+fn assert_detections_bit_exact(a: &[apriltag2_rs::TagDetection], b: &[apriltag2_rs::TagDetection]) {
     assert_eq!(a.len(), b.len(), "detection count mismatch");
     for (da, db) in a.iter().zip(b.iter()) {
         assert_eq!(da.tag_id, db.tag_id);
@@ -291,9 +288,7 @@ fn detect_on_gray_short_buffer_guard_and_reuse_bit_exact() {
         "zero height must return empty"
     );
     assert!(
-        detector
-            .detect_on_gray(&textured, usize::MAX, 2)
-            .is_empty(),
+        detector.detect_on_gray(&textured, usize::MAX, 2).is_empty(),
         "overflowing dimensions must return empty"
     );
 
@@ -327,7 +322,15 @@ fn reuse_detector_across_tiny_varying_dimensions_and_stride() {
 
     // Large frame -> tiny `< 3px` frames -> smaller odd frame -> padded stride -> back to large.
     assert_detections_bit_exact(&detector.detect_on_gray(&img300, w300, h300), &cold300);
-    for (tw_s, th_s) in [(1usize, 1usize), (2, 2), (1, 17), (17, 1), (2, 9), (9, 2), (3, 3)] {
+    for (tw_s, th_s) in [
+        (1usize, 1usize),
+        (2, 2),
+        (1, 17),
+        (17, 1),
+        (2, 9),
+        (9, 2),
+        (3, 3),
+    ] {
         let tiny = vec![255u8; tw_s * th_s];
         assert!(detector.detect_on_gray(&tiny, tw_s, th_s).is_empty());
         let view = GrayImageView {
@@ -360,4 +363,175 @@ fn reuse_detector_across_tiny_varying_dimensions_and_stride() {
     assert_detections_bit_exact(&strided_res, &cold151);
 
     assert_detections_bit_exact(&detector.detect_on_gray(&img300, w300, h300), &cold300);
+}
+
+/// 把 test-images 中 10x10 的 tag36_11_tag 图（1px 白边 + 8x8 码元块）按
+/// `cell_px` 尺度与亚像素相位做 4x4 超采样渲染，得到接近低分辨率相机成像的
+/// 抗锯齿灰度图。返回 (pixels, side, tag 外框理论四角)。
+fn render_tag_scaled(
+    tag_gray: &[u8],
+    tag_w: u32,
+    tag_h: u32,
+    cell_px: f32,
+    phase: (f32, f32),
+    margin: f32,
+) -> (Vec<u8>, usize, [[f32; 2]; 4]) {
+    let tag_cells = 8f32;
+    let tag_px = cell_px * tag_cells;
+    let side = (tag_px + 2.0 * margin).ceil() as usize;
+    let origin = (margin + phase.0, margin + phase.1);
+    let mut pixels = vec![255u8; side * side];
+    let sub = 4usize;
+    for y in 0..side {
+        for x in 0..side {
+            let mut acc = 0u32;
+            for sy in 0..sub {
+                for sx in 0..sub {
+                    let px = x as f32 + (sx as f32 + 0.5) / sub as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / sub as f32;
+                    let u = (px - origin.0) / cell_px;
+                    let v = (py - origin.1) / cell_px;
+                    let sample = if (0.0..tag_cells).contains(&u) && (0.0..tag_cells).contains(&v) {
+                        let cx = (u.floor() as u32).min(7);
+                        let cy = (v.floor() as u32).min(7);
+                        let sx0 = (cx + 1).min(tag_w - 1) as usize;
+                        let sy0 = (cy + 1).min(tag_h - 1) as usize;
+                        tag_gray[sy0 * tag_w as usize + sx0] as u32
+                    } else {
+                        255
+                    };
+                    acc += sample;
+                }
+            }
+            pixels[y * side + x] = (acc / (sub * sub) as u32) as u8;
+        }
+    }
+    let corners = [
+        [origin.0, origin.1],
+        [origin.0 + tag_px, origin.1],
+        [origin.0 + tag_px, origin.1 + tag_px],
+        [origin.0, origin.1 + tag_px],
+    ];
+    (pixels, side, corners)
+}
+
+#[test]
+fn reread_disabled_matches_default_bit_exact() {
+    let (tag, tw, th) = to_gray(&test_images_dir().join("tag36_11_00042.png"));
+    let (pixels, width, height) = embed_tag_on_white(&tag, tw, th, 153);
+    let view = GrayImageView {
+        pixels: &pixels,
+        width,
+        height,
+        stride: width,
+    };
+    let mut baseline = AprilTag2Detector::new();
+    let mut disabled = AprilTag2Detector::new().with_reread_near_miss(false);
+    assert!(!disabled.reread_near_miss());
+    let a = baseline
+        .detect(view.clone())
+        .expect("baseline detect must succeed");
+    let b = disabled
+        .detect(view)
+        .expect("disabled reread detect must succeed");
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(x.tag_id, y.tag_id);
+        assert_eq!(x.hamming, y.hamming);
+        assert_eq!(x.center.x.to_bits(), y.center.x.to_bits());
+        assert_eq!(x.center.y.to_bits(), y.center.y.to_bits());
+        assert_eq!(x.perimeter_px.to_bits(), y.perimeter_px.to_bits());
+        for i in 0..4 {
+            assert_eq!(x.corners[i].x.to_bits(), y.corners[i].x.to_bits());
+            assert_eq!(x.corners[i].y.to_bits(), y.corners[i].y.to_bits());
+        }
+    }
+    assert_eq!(baseline.last_reread_stats().candidates, 0);
+    assert_eq!(disabled.last_reread_stats().recovered, 0);
+}
+
+#[test]
+fn reread_enabled_preserves_accepted_detections_bit_exact() {
+    let (tag, tw, th) = to_gray(&test_images_dir().join("tag36_11_00042.png"));
+    let (pixels, width, height) = embed_tag_on_white(&tag, tw, th, 153);
+    let view = GrayImageView {
+        pixels: &pixels,
+        width,
+        height,
+        stride: width,
+    };
+    let mut baseline = AprilTag2Detector::new();
+    let mut reread = AprilTag2Detector::new().with_reread_near_miss(true);
+    let a = baseline
+        .detect(view.clone())
+        .expect("baseline detect must succeed");
+    let b = reread.detect(view).expect("reread detect must succeed");
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(x.tag_id, y.tag_id);
+        assert_eq!(x.hamming, y.hamming);
+        assert_eq!(x.center.x.to_bits(), y.center.x.to_bits());
+        assert_eq!(x.center.y.to_bits(), y.center.y.to_bits());
+        assert_eq!(x.perimeter_px.to_bits(), y.perimeter_px.to_bits());
+        for i in 0..4 {
+            assert_eq!(x.corners[i].x.to_bits(), y.corners[i].x.to_bits());
+            assert_eq!(x.corners[i].y.to_bits(), y.corners[i].y.to_bits());
+        }
+    }
+}
+
+#[test]
+fn reread_near_miss_rescues_low_resolution_subpixel_tags_without_wrong_ids() {
+    let (tag, tw, th) = to_gray(&test_images_dir().join("tag36_11_00042.png"));
+    let mut baseline = AprilTag2Detector::new();
+    let mut reread = AprilTag2Detector::new().with_reread_near_miss(true);
+    assert!(reread.reread_near_miss());
+
+    let mut rescued = 0usize;
+    let mut triggered = 0usize;
+    for &cell_px in &[1.45f32, 1.6, 1.75, 1.9, 2.1, 2.4, 2.8, 3.2] {
+        for &(px, py) in &[
+            (0.0f32, 0.0f32),
+            (0.25, 0.25),
+            (0.5, 0.5),
+            (0.75, 0.75),
+            (0.13, 0.37),
+            (0.62, 0.18),
+        ] {
+            let (pixels, side, _) = render_tag_scaled(&tag, tw, th, cell_px, (px, py), 16.0);
+            let view = GrayImageView {
+                pixels: &pixels,
+                width: side,
+                height: side,
+                stride: side,
+            };
+            let base = baseline.detect(view.clone()).expect("baseline detect");
+            let got = reread.detect(view).expect("reread detect");
+            triggered += reread.last_reread_stats().candidates;
+            for det in &got {
+                assert!((0..587).contains(&det.tag_id), "invalid id {}", det.tag_id);
+                if det.tag_id != 42 {
+                    assert!(
+                        base.iter().any(|d| d.tag_id == det.tag_id),
+                        "reread introduced wrong id {} at cell_px={} phase=({}, {})",
+                        det.tag_id,
+                        cell_px,
+                        px,
+                        py
+                    );
+                }
+            }
+            if !base.iter().any(|d| d.tag_id == 42) && got.iter().any(|d| d.tag_id == 42) {
+                rescued += 1;
+            }
+        }
+    }
+    assert!(
+        rescued >= 1,
+        "expected at least one baseline miss rescued, rescued={rescued}, triggered={triggered}"
+    );
+    assert!(
+        triggered >= 1,
+        "expected near-miss trigger on at least one candidate"
+    );
 }

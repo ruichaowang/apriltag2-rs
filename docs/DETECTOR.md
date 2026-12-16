@@ -29,8 +29,8 @@ using the same input frames.
 | --- | --- | --- |
 | Gradient direction | Evaluated `atan2` for every interior pixel. | Computes magnitude as before and evaluates `atan2` only when the pixel reaches the edge threshold. Flat and weak-gradient regions skip the angle calculation. |
 | Edge ordering | Collected edges in one vector and stably sorted the whole vector by cost before union-find. | Appends each edge directly to one of 101 integer-cost buckets, then merges from low to high cost. Edges tied on cost still follow pixel scan order. The ordering pass visits the buckets and their entries once. |
-| Cluster collection | Looked up a `BTreeMap` entry for each retained pixel and grew a separate point vector per cluster. | Uses the union-find root as an array index and its member count to reserve a range in a reusable contiguous point buffer. Only cluster ranges are sorted by root before fitting, and each cluster keeps its original pixel order. The root index array uses one `usize` per image pixel. |
-| Tag decoding | Rotated the observed bit pattern inside the loop over all 587 reference codes. | Computes the three rotated forms once per candidate, then reuses the four orientations across all codes. The decoder still compares every code and orientation in the same order and keeps the first match at the lowest Hamming distance. |
+| Cluster collection | Looked up a `BTreeMap` entry for each retained pixel and grew a separate point vector per cluster. | Uses the union-find root as an array index and its member count to reserve a range in a reusable contiguous point buffer. Only cluster ranges are sorted by root before fitting, and each cluster keeps its original pixel order. The root index array uses one `u32` per image pixel, and reused frames reset only the previous frame's active pixels when the image size is unchanged. |
+| Tag decoding | Rotated the observed bit pattern inside the loop over all 587 reference codes. | Computes the three rotated forms once per candidate, then queries a shared `LazyLock` 12-bit pigeonhole CSR index (`TagLookup12`) over the 587 reference codes. The index buckets codes by their low 12 bits and middle 12 bits, validates bucket hits with an exact popcount check, and preserves the lowest-Hamming/id/rotation order. The linear NEON/scalar decoders remain as fallback when the lookup index is not built. |
 | Corner orientation | Solved a 9×9 Jacobi eigenproblem when creating each candidate quad. | Accumulates the corner correspondences when creating the quad and solves the eigenproblem only after the candidate passes decoding. Sampling uses bilinear corner interpolation and does not need the solve. |
 
 The savings depend on the frame. Gradient work depends on how many pixels reach
@@ -38,6 +38,22 @@ the edge threshold, and deferred homography work depends on how many candidate
 quads fail decoding. These are reductions in operations and allocations derived
 from the implementation. The repository's regression tests do not measure a
 before-and-after latency or throughput gain.
+
+## Optional candidate re-read
+
+The default detector path keeps nearest-pixel sampling in step 4 and decodes
+through the 12-bit lookup index. Setting
+`AprilTag2Detector::with_reread_near_miss(true)` (default `false`) enables a
+second-pass decode for quads that fail the primary decode and whose code lies at
+dictionary Hamming distance `2..=4`. The primary decode still uses the 12-bit
+lookup index; only when it misses is the minimum Hamming distance scanned over
+the dictionary. A matching candidate has its border gray models and 36 data bits
+re-sampled at the same grid coordinates with bilinear interpolation of the
+original grayscale image, then is accepted only at Hamming distance `<= 1`
+through the same lookup decoder. Accepted detections reuse the same homography
+corner ordering and overlap resolution, and `last_reread_stats()` reports the
+number of triggered candidates and recovered detections. With the flag disabled
+the detection path and output are unchanged.
 
 ## Camera frame handling
 

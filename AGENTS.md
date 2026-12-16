@@ -9,9 +9,10 @@ understand its ordering and floating-point constraints.
 - Target Rust `rust-version = "1.100.1"` and `edition = "2024"`. ARM64 NEON
   paths are gated strictly with `#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]`
   without adding Cargo features.
-- Preserve the packed grayscale API, the checked strided API, and the
-  `TagDetection` tuple layout. Reuse a detector across frames to exercise its
-  persistent scratch storage.
+- Preserve the packed grayscale API (`detect_on_gray`), the checked strided API
+  (`detect(GrayImageView)`), and the structured `TagDetection` / `PixelPoint`
+  layout. Reuse a detector across frames to exercise its persistent scratch
+  storage.
 - Treat changes to traversal order, accumulation precision, and fused
   multiply-add operations as potential detection changes. For compatibility work,
   compare against the legacy C++ path on the same inputs and report which output

@@ -5,11 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0-rc.2]
+
+### Changed
+- Align public API with the structured `TagDetection` and `PixelPoint` types (`tag_id`, `corners`, `center`, `hamming: u8`, `perimeter_px`, `PixelPoint::to_tuple` / `From<(f32, f32)>`).
+- Disable runtime `APTAGS_LOG` / `APTAGS_TIMING` environment-variable logging in the detector core.
+- Guard `detect_on_gray` against invalid dimensions, size overflow, and short buffers so reused scratch buffers (`fim_orig`) are never partially overwritten or polluted.
+- Eliminate per-frame full-frame zeroing of `fim_theta` and restrict `fim_mag` zeroing to the 1px outer border (full zeroing only for `< 3px` dimensions), checking neighbor `mag >= MIN_MAG` before reading `theta` in `calc_edges`.
+- Add `UnionFindSimple::connect_roots` for `merge_edges` to reuse already-resolved representatives without changing tie-break merge direction.
+- Skip the 36 interior grid cells during Step 8 white/black border model sampling while preserving border traversal and floating-point accumulation order.
+- Enforce `unwrap_used = "deny"` and `expect_used = "deny"` via `[lints.clippy]` in `Cargo.toml`.
+
+## [0.2.0-rc.1]
 
 - Upgrade crate to `edition = "2024"` and declare `rust-version = "1.100.1"`; add `[profile.dev.package.image] opt-level = 3` for faster local debug test decoding.
 - Add checked detection of row-padded grayscale buffers with `detect(GrayImageView)`.
-- Speed up edge grouping, gradient evaluation, cluster fitting preparation and decoding while retaining the existing tuple output of `detect_on_gray`.
+- Speed up edge grouping, gradient evaluation, cluster fitting preparation and decoding.
 - Apply bit-exact P0 structural optimizations: eliminate full-frame `fim_seg` copy before Gaussian filtering, const-ify the 3-tap `segSigma=0.8` Gaussian kernel, skip redundant per-frame zeroing of `tmin`/`tmax`/`mmin`/`mmax`, compact `UnionFindSimple`/`Edge`/`Clusters` indices to `u32`, and fast-skip isolated background pixels during cluster collection.
 - Add bit-exact Safe ARM64 NEON implementations (`#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]`, zero new features or runtime dependencies) for 3-tap horizontal Gaussian filtering, gradient magnitude/thresholding, and Tag36h11 Hamming decoding (with unique-match early exit).
 - Add `examples/bench_accuracy.rs` for bit-exact accuracy and performance regression benchmarking against saved baselines.

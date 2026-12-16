@@ -40,9 +40,10 @@ fn print_tags(
     stride: usize,
 ) -> Result<(), DetectionError> {
     let frame = GrayImageView { pixels, width, height, stride };
-    for (id, corners, center, hamming, perimeter) in detector.detect(frame)? {
+    for tag in detector.detect(frame)? {
         println!(
-            "id={id}, center={center:?}, corners={corners:?}, hamming={hamming}, perimeter={perimeter}"
+            "id={}, center=({}, {}), corners={:?}, hamming={}, perimeter={}",
+            tag.tag_id, tag.center.x, tag.center.y, tag.corners, tag.hamming, tag.perimeter_px
         );
     }
     Ok(())

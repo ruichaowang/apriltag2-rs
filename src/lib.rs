@@ -25,8 +25,8 @@
 //! let gray_data = vec![0u8; width * height];
 //! let mut detector = AprilTag2Detector::new();
 //! let detections = detector.detect_on_gray(&gray_data, width, height);
-//! for (id, corners, center, hamming, perimeter) in &detections {
-//!     println!("Tag {} at center ({}, {})", id, center.0, center.1);
+//! for d in &detections {
+//!     println!("Tag {} at center ({}, {})", d.tag_id, d.center.x, d.center.y);
 //! }
 //! ```
 
@@ -625,6 +625,26 @@ const _: () = assert!(
     "TAG36H11_CODES must have 587 entries"
 );
 
+/// 像素坐标点（f32 精度）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl From<(f32, f32)> for PixelPoint {
+    fn from((x, y): (f32, f32)) -> Self {
+        Self { x, y }
+    }
+}
+
+impl PixelPoint {
+    /// 转换为元组，方便与旧代码交互
+    pub fn to_tuple(self) -> (f32, f32) {
+        (self.x, self.y)
+    }
+}
+
 /// 灰度图像视图（零拷贝借用）
 ///
 /// `stride` 为每行字节数，必须 `>= width`。
@@ -659,8 +679,21 @@ impl std::error::Error for DetectionError {}
 
 /// 单个 Tag 检测结果
 ///
-/// 元组字段：`(tag_id, 四个角点, 中心坐标, 汉明距离, 观测周长)`
-pub type TagDetection = (i32, [(f32, f32); 4], (f32, f32), usize, f32);
+/// 字段语义：
+/// - `tag_id`: AprilTag ID
+/// - `corners`: 四个角点，顺序为 **从 quad 的 homography 逆变换得到**，
+///   起点和旋转方向由 `best_rot` 决定，与上游 C++ AprilTag2 一致
+/// - `center`: Tag 中心坐标
+/// - `hamming`: 汉明距离（解码错误位数）
+/// - `perimeter_px`: 观测周长（px）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TagDetection {
+    pub tag_id: i32,
+    pub corners: [PixelPoint; 4],
+    pub center: PixelPoint,
+    pub hamming: u8,
+    pub perimeter_px: f32,
+}
 
 // ---------------------------------------------------------------------------
 // Math utilities
@@ -706,9 +739,21 @@ impl FloatImage {
         self.data.resize(width * height, 0.0);
     }
 
-    fn resize_zeroed(&mut self, width: usize, height: usize) {
+    fn resize_zero_border(&mut self, width: usize, height: usize) {
         self.resize(width, height);
-        self.data.fill(0.0);
+        if width < 3 || height < 3 {
+            self.data.fill(0.0);
+            return;
+        }
+        // Top row (y == 0) and bottom row (y == height - 1)
+        self.data[..width].fill(0.0);
+        self.data[(height - 1) * width..].fill(0.0);
+        // Left (x == 0) and right (x == width - 1) columns for interior rows
+        for y in 1..height - 1 {
+            let row = y * width;
+            self.data[row] = 0.0;
+            self.data[row + width - 1] = 0.0;
+        }
     }
 
     fn load_from_u8(&mut self, data: &[u8], width: usize, height: usize, stride: usize) {
@@ -885,10 +930,7 @@ fn convolve_horiz_3_neon(src: &[f32], tmp: &mut [f32], w: usize, hh: usize, k: [
     }
 }
 
-#[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "neon", not(test)),
-    allow(dead_code)
-)]
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 fn convolve_horiz_3_scalar(src: &[f32], tmp: &mut [f32], w: usize, hh: usize, k: [f32; 3]) {
     let [h0, h1, h2] = k;
     for y in 0..hh {
@@ -989,10 +1031,7 @@ fn compute_gradient_row_scalar(
     }
 }
 
-#[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "neon", not(test)),
-    allow(dead_code)
-)]
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 fn compute_gradient_scalar(
     seg: &[f32],
     w: usize,
@@ -1147,24 +1186,25 @@ impl UnionFindSimple {
         self.size[a as usize]
     }
 
-    fn connect_nodes(&mut self, a: u32, b: u32) -> u32 {
-        let ra = self.get_representative(a);
-        let rb = self.get_representative(b);
-        if ra == rb {
-            return ra;
+    #[inline]
+    fn connect_roots(&mut self, root_a: u32, root_b: u32) -> u32 {
+        debug_assert_eq!(self.parent[root_a as usize], root_a);
+        debug_assert_eq!(self.parent[root_b as usize], root_b);
+        if root_a == root_b {
+            return root_a;
         }
-        let sa = self.size[ra as usize];
-        let sb = self.size[rb as usize];
+        let sa = self.size[root_a as usize];
+        let sb = self.size[root_b as usize];
         if sa > sb {
             // a is larger — b joins a, return a (matches C++ asz > bsz branch)
-            self.parent[rb as usize] = ra;
-            self.size[ra as usize] += sb;
-            ra
+            self.parent[root_b as usize] = root_a;
+            self.size[root_a as usize] += sb;
+            root_a
         } else {
             // b is larger or equal — a joins b, return b (matches C++ else branch)
-            self.parent[ra as usize] = rb;
-            self.size[rb as usize] += sa;
-            rb
+            self.parent[root_a as usize] = root_b;
+            self.size[root_b as usize] += sa;
+            root_b
         }
     }
 }
@@ -1185,10 +1225,8 @@ impl Edge {
     const THETA_THRESH: f32 = 100.0;
     const MAG_THRESH: f32 = 1200.0;
 
-    fn edge_cost(theta0: f32, theta1: f32, mag1: f32) -> Option<usize> {
-        if mag1 < Self::MIN_MAG {
-            return None;
-        }
+    #[inline]
+    fn edge_cost(theta0: f32, theta1: f32) -> Option<usize> {
         let theta_err = mod2pi(theta1 - theta0).abs();
         if theta_err > Self::MAX_EDGE_COST {
             return None;
@@ -1196,6 +1234,29 @@ impl Edge {
         Some(((theta_err / Self::MAX_EDGE_COST) * Self::WEIGHT_SCALE as f32) as usize)
     }
 
+    #[inline(always)]
+    fn try_push_edge(
+        theta0: f32,
+        this: u32,
+        nb: usize,
+        theta: &[f32],
+        mag: &[f32],
+        buckets: &mut [Vec<Edge>; Edge::WEIGHT_SCALE + 1],
+    ) {
+        // Check neighbor magnitude before reading theta: `fim_theta` is only written
+        // for pixels with `mag >= MIN_MAG` and is not zeroed between frames.
+        if mag[nb] < Self::MIN_MAG {
+            return;
+        }
+        if let Some(c) = Self::edge_cost(theta0, theta[nb]) {
+            buckets[c].push(Edge {
+                pixel_idx_a: this,
+                pixel_idx_b: nb as u32,
+            });
+        }
+    }
+
+    #[inline]
     fn calc_edges(
         theta0: f32,
         x: usize,
@@ -1205,35 +1266,27 @@ impl Edge {
         buckets: &mut [Vec<Edge>; Edge::WEIGHT_SCALE + 1],
     ) {
         let w = theta.width();
-        let this = (y * w + x) as u32;
-        let mut add = |cost: Option<usize>, a: u32, b: u32| {
-            if let Some(c) = cost {
-                buckets[c].push(Edge {
-                    pixel_idx_a: a,
-                    pixel_idx_b: b,
-                });
-            }
-        };
-        add(
-            Self::edge_cost(theta0, theta.get(x + 1, y), mag.get(x + 1, y)),
+        let row = y * w;
+        let next_row = row + w;
+        let this = (row + x) as u32;
+        Self::try_push_edge(theta0, this, row + x + 1, &theta.data, &mag.data, buckets);
+        Self::try_push_edge(theta0, this, next_row + x, &theta.data, &mag.data, buckets);
+        Self::try_push_edge(
+            theta0,
             this,
-            (y * w + x + 1) as u32,
-        );
-        add(
-            Self::edge_cost(theta0, theta.get(x, y + 1), mag.get(x, y + 1)),
-            this,
-            ((y + 1) * w + x) as u32,
-        );
-        add(
-            Self::edge_cost(theta0, theta.get(x + 1, y + 1), mag.get(x + 1, y + 1)),
-            this,
-            ((y + 1) * w + x + 1) as u32,
+            next_row + x + 1,
+            &theta.data,
+            &mag.data,
+            buckets,
         );
         if x > 0 {
-            add(
-                Self::edge_cost(theta0, theta.get(x - 1, y + 1), mag.get(x - 1, y + 1)),
+            Self::try_push_edge(
+                theta0,
                 this,
-                ((y + 1) * w + x - 1) as u32,
+                next_row + x - 1,
+                &theta.data,
+                &mag.data,
+                buckets,
             );
         }
     }
@@ -1281,7 +1334,7 @@ impl Edge {
                 && (mmaxab - mminab)
                     <= (mmax[ia] - mmin[ia]).min(mmax[ib] - mmin[ib]) + Self::MAG_THRESH / sz_sum
             {
-                let idab = uf.connect_nodes(ida, idb) as usize;
+                let idab = uf.connect_roots(ida, idb) as usize;
                 tmin[idab] = tminab;
                 tmax[idab] = tmaxab;
                 mmin[idab] = mminab;
@@ -2072,10 +2125,7 @@ struct TagFamily {
     black_border: usize,
 }
 
-#[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "neon", not(test)),
-    allow(dead_code)
-)]
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 fn decode_codes_scalar(
     codes: &[u64],
     rotations: [u64; 4],
@@ -2322,8 +2372,12 @@ impl DetectorScratch {
 
     fn prepare(&mut self, width: usize, height: usize) {
         let npixels = width * height;
-        self.fim_theta.resize_zeroed(width, height);
-        self.fim_mag.resize_zeroed(width, height);
+        // `fim_theta` is written by `compute_gradient` for every pixel with `mag >= MIN_MAG`
+        // and only read after checking `mag >= MIN_MAG`, so full-frame zeroing is unnecessary.
+        self.fim_theta.resize(width, height);
+        // `compute_gradient` overwrites every interior pixel (`1..w-1, 1..h-1`) of `fim_mag`,
+        // so only the 1px outer border (or full image when w < 3 || h < 3) needs zeroing.
+        self.fim_mag.resize_zero_border(width, height);
         self.uf.reset(npixels);
         // `tmin`/`tmax`/`mmin`/`mmax` are initialized per active edge pixel in Step 4
         // before any `merge_edges` access; avoid redundant full-frame zeroing across frames.
@@ -2345,10 +2399,6 @@ impl DetectorScratch {
         self.detections.clear();
         self.final_detections.clear();
     }
-}
-
-fn aptag_log_enabled() -> bool {
-    std::env::var_os("APTAGS_LOG").is_some() || std::env::var_os("APTAGS_TIMING").is_some()
 }
 
 /// AprilTag2 检测器主结构体
@@ -2377,6 +2427,7 @@ impl AprilTag2Detector {
     /// 在灰度图像上检测 AprilTag（新 API）
     ///
     /// 接受 `GrayImageView`（带 stride），返回 `Result`。
+    /// 不读取环境变量，诊断由调用方控制。
     pub fn detect(
         &mut self,
         image: GrayImageView<'_>,
@@ -2407,12 +2458,22 @@ impl AprilTag2Detector {
     /// 在灰度图像上检测 AprilTag（兼容 API）
     ///
     /// 输入为紧排行，行步长等于宽度。
+    /// 保留以兼容现有调用方，新代码应直接使用 `detect()`。
     pub fn detect_on_gray(
         &mut self,
         gray_data: &[u8],
         width: usize,
         height: usize,
     ) -> Vec<TagDetection> {
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let Some(required) = width.checked_mul(height) else {
+            return Vec::new();
+        };
+        if required > u32::MAX as usize || gray_data.len() < required {
+            return Vec::new();
+        }
         self.detect_impl(gray_data, width, height, width)
     }
 
@@ -2426,13 +2487,16 @@ impl AprilTag2Detector {
     ) -> Vec<TagDetection> {
         if width == 0
             || height == 0
+            || stride < width
             || width
                 .checked_mul(height)
                 .is_none_or(|n| n > u32::MAX as usize)
+            || stride
+                .checked_mul(height)
+                .is_none_or(|req| gray_data.len() < req)
         {
             return Vec::new();
         }
-        let t_start = std::time::Instant::now();
         let family = &self.family;
         let scratch = &mut self.scratch;
         scratch.prepare(width, height);
@@ -2636,9 +2700,17 @@ impl AprilTag2Detector {
             let mut black_model = GrayModel::new();
             let mut white_model = GrayModel::new();
 
-            for iy in -1..=(dd as i32) {
+            let dd_i32 = dd as i32;
+            for iy in -1..=dd_i32 {
                 let y = (iy as f32 + 0.5) / dd as f32;
-                for ix in -1..=(dd as i32) {
+                let y_white = iy == -1 || iy == dd_i32;
+                let y_black = iy == 0 || iy == dd_i32 - 1;
+                for ix in -1..=dd_i32 {
+                    let is_white = y_white || ix == -1 || ix == dd_i32;
+                    let is_black = !is_white && (y_black || ix == 0 || ix == dd_i32 - 1);
+                    if !is_white && !is_black {
+                        continue;
+                    }
                     let x = (ix as f32 + 0.5) / dd as f32;
                     let (px, py) = quad.interpolate01(x, y);
                     // Match C++: check irx < 0 explicitly (negative f32 as usize saturates to 0, not caught by >= w)
@@ -2648,9 +2720,9 @@ impl AprilTag2Detector {
                         continue;
                     }
                     let v = scratch.fim_orig.get(irx as usize, iry as usize);
-                    if iy == -1 || iy == dd as i32 || ix == -1 || ix == dd as i32 {
+                    if is_white {
                         white_model.add_observation(x, y, v);
-                    } else if iy == 0 || iy == (dd as i32 - 1) || ix == 0 || ix == (dd as i32 - 1) {
+                    } else {
                         black_model.add_observation(x, y, v);
                     }
                 }
@@ -2724,13 +2796,19 @@ impl AprilTag2Detector {
                 }
 
                 let center = quad.interpolate01(0.5, 0.5);
-                scratch.detections.push((
-                    tag_id as i32,
-                    ordered_corners,
-                    (center.0, center.1),
-                    ham_dist,
-                    quad.observed_perimeter,
-                ));
+                let det = TagDetection {
+                    tag_id: tag_id as i32,
+                    corners: [
+                        PixelPoint::from(ordered_corners[0]),
+                        PixelPoint::from(ordered_corners[1]),
+                        PixelPoint::from(ordered_corners[2]),
+                        PixelPoint::from(ordered_corners[3]),
+                    ],
+                    center: PixelPoint::from(center),
+                    hamming: ham_dist as u8,
+                    perimeter_px: quad.observed_perimeter,
+                };
+                scratch.detections.push(det);
             }
         }
 
@@ -2740,19 +2818,19 @@ impl AprilTag2Detector {
         for &det in &scratch.detections {
             let mut conflict_idx: Option<usize> = None;
             for (i, other) in scratch.final_detections.iter().enumerate() {
-                if det.0 != other.0 {
+                if det.tag_id != other.tag_id {
                     continue;
                 }
-                let radius = (dist2(det.1[0], det.1[1]).sqrt()
-                    + dist2(det.1[1], det.1[2]).sqrt()
-                    + dist2(det.1[2], det.1[3]).sqrt()
-                    + dist2(det.1[3], det.1[0]).sqrt()
-                    + dist2(other.1[0], other.1[1]).sqrt()
-                    + dist2(other.1[1], other.1[2]).sqrt()
-                    + dist2(other.1[2], other.1[3]).sqrt()
-                    + dist2(other.1[3], other.1[0]).sqrt())
+                let radius = (dist2(det.corners[0].to_tuple(), det.corners[1].to_tuple()).sqrt()
+                    + dist2(det.corners[1].to_tuple(), det.corners[2].to_tuple()).sqrt()
+                    + dist2(det.corners[2].to_tuple(), det.corners[3].to_tuple()).sqrt()
+                    + dist2(det.corners[3].to_tuple(), det.corners[0].to_tuple()).sqrt()
+                    + dist2(other.corners[0].to_tuple(), other.corners[1].to_tuple()).sqrt()
+                    + dist2(other.corners[1].to_tuple(), other.corners[2].to_tuple()).sqrt()
+                    + dist2(other.corners[2].to_tuple(), other.corners[3].to_tuple()).sqrt()
+                    + dist2(other.corners[3].to_tuple(), other.corners[0].to_tuple()).sqrt())
                     / 16.0;
-                if dist2(det.2, other.2).sqrt() < radius {
+                if dist2(det.center.to_tuple(), other.center.to_tuple()).sqrt() < radius {
                     conflict_idx = Some(i);
                     break;
                 }
@@ -2763,9 +2841,9 @@ impl AprilTag2Detector {
                 }
                 Some(i) => {
                     // keep the better detection: lower hamming wins; same hamming → larger perimeter
-                    if det.3 < scratch.final_detections[i].3
-                        || (det.3 == scratch.final_detections[i].3
-                            && det.4 > scratch.final_detections[i].4)
+                    if det.hamming < scratch.final_detections[i].hamming
+                        || (det.hamming == scratch.final_detections[i].hamming
+                            && det.perimeter_px > scratch.final_detections[i].perimeter_px)
                     {
                         scratch.final_detections[i] = det;
                     }
@@ -2773,17 +2851,7 @@ impl AprilTag2Detector {
             }
         }
 
-        scratch.final_detections.sort_by_key(|d| d.0);
-        if aptag_log_enabled() {
-            let elapsed = t_start.elapsed();
-            eprintln!(
-                "[TIME] Rust AT2 detect_on_gray: {:.1} ms ({} tags, {}x{})",
-                elapsed.as_secs_f64() * 1000.0,
-                scratch.final_detections.len(),
-                width,
-                height
-            );
-        }
+        scratch.final_detections.sort_by_key(|d| d.tag_id);
         scratch.final_detections.clone()
     }
 }
@@ -2929,6 +2997,123 @@ mod tests {
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
             check(state & ((1u64 << 36) - 1));
+        }
+    }
+
+    #[test]
+    fn union_find_connect_roots_preserves_tie_break_direction() {
+        let mut uf = UnionFindSimple::new(6);
+        // Equal size (1 == 1): a joins b, returns b.
+        let r01 = uf.connect_roots(0, 1);
+        assert_eq!(r01, 1);
+        assert_eq!(uf.get_representative(0), 1);
+        assert_eq!(uf.get_set_size(1), 2);
+
+        // Larger a (size 2) vs smaller b (size 1): b joins a, returns a.
+        let r12 = uf.connect_roots(1, 2);
+        assert_eq!(r12, 1);
+        assert_eq!(uf.get_representative(2), 1);
+        assert_eq!(uf.get_set_size(1), 3);
+
+        // Smaller a (size 1) vs larger b (size 3): a joins b, returns b.
+        let r31 = uf.connect_roots(3, 1);
+        assert_eq!(r31, 1);
+        assert_eq!(uf.get_representative(3), 1);
+        assert_eq!(uf.get_set_size(1), 4);
+
+        // Same root is a no-op.
+        assert_eq!(uf.connect_roots(1, 1), 1);
+        assert_eq!(uf.get_set_size(1), 4);
+
+        // Equal size (2 == 2): a joins b, returns b.
+        let mut uf2 = UnionFindSimple::new(4);
+        let ra = uf2.connect_roots(0, 1); // root 1, size 2
+        let rb = uf2.connect_roots(2, 3); // root 3, size 2
+        assert_eq!(uf2.connect_roots(ra, rb), rb);
+        assert_eq!(uf2.get_representative(0), rb);
+        assert_eq!(uf2.get_set_size(rb), 4);
+    }
+
+    #[test]
+    fn detect_on_gray_short_buffer_does_not_touch_fim_orig() {
+        let mut detector = AprilTag2Detector::new();
+        let w = 32usize;
+        let h = 24usize;
+        let img: Vec<u8> = (0..w * h).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let _ = detector.detect_on_gray(&img, w, h);
+        let saved_orig: Vec<u32> = detector
+            .scratch
+            .fim_orig
+            .data
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(saved_orig.len(), w * h);
+
+        // Short by 1 byte, missing last row, empty slice, zero dims, multiplication overflow
+        assert!(detector.detect_on_gray(&img[..w * h - 1], w, h).is_empty());
+        assert!(detector.detect_on_gray(&img[..w * (h - 1)], w, h).is_empty());
+        assert!(detector.detect_on_gray(&[], w, h).is_empty());
+        assert!(detector.detect_on_gray(&img, 0, h).is_empty());
+        assert!(detector.detect_on_gray(&img, w, 0).is_empty());
+        assert!(detector.detect_on_gray(&img, usize::MAX, 2).is_empty());
+
+        // `fim_orig` must remain untouched after rejected calls.
+        let after_orig: Vec<u32> = detector
+            .scratch
+            .fim_orig
+            .data
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(saved_orig, after_orig);
+    }
+
+    #[test]
+    fn prepare_tiny_and_poisoned_scratch_does_not_leak() {
+        let mut detector = AprilTag2Detector::new();
+
+        // Pre-poison buffers with extreme / NaN values and verify `< 3px` images clear fim_mag fully.
+        for (w, h) in [(1usize, 1usize), (2, 2), (2, 7), (7, 2)] {
+            detector.scratch.fim_theta.data = vec![f32::NAN; 128];
+            detector.scratch.fim_mag.data = vec![999.0; 128];
+            let img = vec![200u8; w * h];
+            assert!(detector.detect_on_gray(&img, w, h).is_empty());
+            assert_eq!(detector.scratch.fim_mag.data.len(), w * h);
+            assert!(
+                detector
+                    .scratch
+                    .fim_mag
+                    .data
+                    .iter()
+                    .all(|&v| v.to_bits() == 0.0f32.to_bits()),
+                "fim_mag must be fully zeroed for {w}x{h}"
+            );
+        }
+
+        // Pre-poison buffers before a larger frame and check 1px border is 0.0 and no NaN leaks.
+        let w = 25usize;
+        let h = 19usize;
+        detector.scratch.fim_theta.data = vec![f32::NAN; w * h * 2];
+        detector.scratch.fim_mag.data = vec![999.0; w * h * 2];
+        let mut img = vec![120u8; w * h];
+        for y in 4..h - 4 {
+            for x in 4..w - 4 {
+                img[y * w + x] = if (x + y) % 2 == 0 { 20 } else { 240 };
+            }
+        }
+        let dets_poisoned = detector.detect_on_gray(&img, w, h);
+        let dets_cold = AprilTag2Detector::new().detect_on_gray(&img, w, h);
+        assert_eq!(dets_poisoned, dets_cold);
+
+        // Verify 1px outer border of fim_mag is exactly 0.0.
+        for x in 0..w {
+            assert_eq!(detector.scratch.fim_mag.get(x, 0).to_bits(), 0);
+            assert_eq!(detector.scratch.fim_mag.get(x, h - 1).to_bits(), 0);
+        }
+        for y in 0..h {
+            assert_eq!(detector.scratch.fim_mag.get(0, y).to_bits(), 0);
+            assert_eq!(detector.scratch.fim_mag.get(w - 1, y).to_bits(), 0);
         }
     }
 }

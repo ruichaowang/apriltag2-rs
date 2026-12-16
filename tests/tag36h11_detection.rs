@@ -1,5 +1,6 @@
 // Integration tests for Tag36h11 detection using real test images from
 // https://github.com/AprilRobotics/apriltag-imgs
+#![allow(clippy::expect_used)]
 
 use apriltag2_rs::AprilTag2Detector;
 use std::path::PathBuf;
@@ -95,11 +96,9 @@ fn detect_all_tag36h11_individual_tags() {
 
         let detections = detector.detect_on_gray(&scaled, sw, sh);
 
-        let found = detections
-            .iter()
-            .any(|(id, _, _, _, _)| *id == expected_id as i32);
+        let found = detections.iter().any(|d| d.tag_id == expected_id as i32);
         if !found {
-            let det_ids: Vec<i32> = detections.iter().map(|(id, _, _, _, _)| *id).collect();
+            let det_ids: Vec<i32> = detections.iter().map(|d| d.tag_id).collect();
             failed.push((name, format!("expected {expected_id}, got {det_ids:?}")));
         }
         total += 1;
@@ -146,10 +145,11 @@ fn detect_mosaic_all_tags() {
     );
 
     // All detected IDs should be within valid Tag36h11 range (0..587).
-    for (id, _, _, _hamming, _) in &detections {
+    for d in &detections {
         assert!(
-            (0..587).contains(&(*id as usize)),
-            "Detected ID {id} outside valid Tag36h11 range"
+            (0..587).contains(&(d.tag_id as usize)),
+            "Detected ID {} outside valid Tag36h11 range",
+            d.tag_id
         );
     }
 }
@@ -181,7 +181,7 @@ fn gray_image_view_respects_row_stride() {
             stride: width,
         };
         let expected = detector.detect(packed.clone()).expect("valid packed input");
-        assert!(expected.iter().any(|tag| tag.0 == 42));
+        assert!(expected.iter().any(|tag| tag.tag_id == 42));
         assert_eq!(expected, detector.detect_on_gray(&pixels, width, height));
 
         for padding in [16, 64] {
@@ -227,4 +227,137 @@ fn gray_image_view_respects_row_stride() {
             Err(DetectionError::InvalidDimensions)
         );
     }
+}
+
+fn assert_detections_bit_exact(
+    a: &[apriltag2_rs::TagDetection],
+    b: &[apriltag2_rs::TagDetection],
+) {
+    assert_eq!(a.len(), b.len(), "detection count mismatch");
+    for (da, db) in a.iter().zip(b.iter()) {
+        assert_eq!(da.tag_id, db.tag_id);
+        assert_eq!(da.hamming, db.hamming);
+        assert_eq!(da.perimeter_px.to_bits(), db.perimeter_px.to_bits());
+        assert_eq!(da.center.x.to_bits(), db.center.x.to_bits());
+        assert_eq!(da.center.y.to_bits(), db.center.y.to_bits());
+        for i in 0..4 {
+            assert_eq!(da.corners[i].x.to_bits(), db.corners[i].x.to_bits());
+            assert_eq!(da.corners[i].y.to_bits(), db.corners[i].y.to_bits());
+        }
+    }
+}
+
+#[test]
+fn detect_on_gray_short_buffer_guard_and_reuse_bit_exact() {
+    let (tag, tw, th) = to_gray(&test_images_dir().join("tag36_11_00042.png"));
+    let (textured, width, height) = embed_tag_on_white(&tag, tw, th, 300);
+
+    // Cold-start ground truth on the high-texture tag image.
+    let cold_expected = AprilTag2Detector::new().detect_on_gray(&textured, width, height);
+    assert!(
+        cold_expected.iter().any(|d| d.tag_id == 42),
+        "cold detector must detect tag 42"
+    );
+
+    let mut detector = AprilTag2Detector::new();
+
+    // 1. High-texture image populates scratch buffers.
+    let first = detector.detect_on_gray(&textured, width, height);
+    assert_detections_bit_exact(&first, &cold_expected);
+
+    // 2. Short buffers must return empty without polluting reused scratch.
+    assert!(
+        detector
+            .detect_on_gray(&textured[..width * height - 1], width, height)
+            .is_empty(),
+        "short by 1 byte must return empty"
+    );
+    assert!(
+        detector
+            .detect_on_gray(&textured[..width * (height - 1)], width, height)
+            .is_empty(),
+        "missing last row must return empty"
+    );
+    assert!(
+        detector.detect_on_gray(&[], width, height).is_empty(),
+        "empty slice must return empty"
+    );
+    assert!(
+        detector.detect_on_gray(&textured, 0, height).is_empty(),
+        "zero width must return empty"
+    );
+    assert!(
+        detector.detect_on_gray(&textured, width, 0).is_empty(),
+        "zero height must return empty"
+    );
+    assert!(
+        detector
+            .detect_on_gray(&textured, usize::MAX, 2)
+            .is_empty(),
+        "overflowing dimensions must return empty"
+    );
+
+    // 3. All-black image must return empty (no residual pixels from prior high-texture frame).
+    let black = vec![0u8; width * height];
+    assert!(
+        detector.detect_on_gray(&black, width, height).is_empty(),
+        "all-black image must return empty"
+    );
+
+    // 4. Original image again must be 100% bit-exact vs cold start.
+    let again = detector.detect_on_gray(&textured, width, height);
+    assert_detections_bit_exact(&again, &cold_expected);
+}
+
+#[test]
+fn reuse_detector_across_tiny_varying_dimensions_and_stride() {
+    use apriltag2_rs::GrayImageView;
+
+    let dir = test_images_dir();
+    let (tag42, tw, th) = to_gray(&dir.join("tag36_11_00042.png"));
+    let (img300, w300, h300) = embed_tag_on_white(&tag42, tw, th, 300);
+    let (img151, w151, h151) = embed_tag_on_white(&tag42, tw, th, 151);
+
+    let cold300 = AprilTag2Detector::new().detect_on_gray(&img300, w300, h300);
+    let cold151 = AprilTag2Detector::new().detect_on_gray(&img151, w151, h151);
+    assert!(cold300.iter().any(|d| d.tag_id == 42));
+    assert!(cold151.iter().any(|d| d.tag_id == 42));
+
+    let mut detector = AprilTag2Detector::new();
+
+    // Large frame -> tiny `< 3px` frames -> smaller odd frame -> padded stride -> back to large.
+    assert_detections_bit_exact(&detector.detect_on_gray(&img300, w300, h300), &cold300);
+    for (tw_s, th_s) in [(1usize, 1usize), (2, 2), (1, 17), (17, 1), (2, 9), (9, 2), (3, 3)] {
+        let tiny = vec![255u8; tw_s * th_s];
+        assert!(detector.detect_on_gray(&tiny, tw_s, th_s).is_empty());
+        let view = GrayImageView {
+            pixels: &tiny,
+            width: tw_s,
+            height: th_s,
+            stride: tw_s,
+        };
+        assert_eq!(detector.detect(view), Ok(Vec::new()));
+    }
+
+    assert_detections_bit_exact(&detector.detect_on_gray(&img151, w151, h151), &cold151);
+
+    let stride = w151 + 29;
+    let mut padded = vec![0xAAu8; stride * h151];
+    for (src, dst) in img151
+        .chunks_exact(w151)
+        .zip(padded.chunks_exact_mut(stride))
+    {
+        dst[..w151].copy_from_slice(src);
+    }
+    let strided_res = detector
+        .detect(GrayImageView {
+            pixels: &padded,
+            width: w151,
+            height: h151,
+            stride,
+        })
+        .expect("valid strided frame");
+    assert_detections_bit_exact(&strided_res, &cold151);
+
+    assert_detections_bit_exact(&detector.detect_on_gray(&img300, w300, h300), &cold300);
 }

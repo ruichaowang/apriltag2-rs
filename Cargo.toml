@@ -1,6 +1,6 @@
 [package]
 name = "apriltag2-rs"
-version = "0.1.0"
+version = "0.2.0-rc.2"
 edition = "2024"
 rust-version = "1.100.1"
 license = "LGPL-2.1-only"
@@ -23,3 +23,7 @@ image = "0.25"
 
 [profile.dev.package.image]
 opt-level = 3
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

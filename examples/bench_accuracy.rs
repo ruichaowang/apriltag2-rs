@@ -1,4 +1,6 @@
-use apriltag2_rs::{AprilTag2Detector, GrayImageView, TagDetection};
+#![allow(clippy::expect_used)]
+
+use apriltag2_rs::{AprilTag2Detector, GrayImageView, PixelPoint, TagDetection};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -322,22 +324,22 @@ fn dump_baseline(path: &Path, data: &RunData) {
     }
     for (case_name, dets) in &data.cases {
         out.push_str(&format!("CASE {} {}\n", case_name, dets.len()));
-        for &(id, corners, center, hamming, perimeter) in dets {
+        for det in dets {
             out.push_str(&format!(
                 "DET {} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {} {:08x}\n",
-                id,
-                corners[0].0.to_bits(),
-                corners[0].1.to_bits(),
-                corners[1].0.to_bits(),
-                corners[1].1.to_bits(),
-                corners[2].0.to_bits(),
-                corners[2].1.to_bits(),
-                corners[3].0.to_bits(),
-                corners[3].1.to_bits(),
-                center.0.to_bits(),
-                center.1.to_bits(),
-                hamming,
-                perimeter.to_bits(),
+                det.tag_id,
+                det.corners[0].x.to_bits(),
+                det.corners[0].y.to_bits(),
+                det.corners[1].x.to_bits(),
+                det.corners[1].y.to_bits(),
+                det.corners[2].x.to_bits(),
+                det.corners[2].y.to_bits(),
+                det.corners[3].x.to_bits(),
+                det.corners[3].y.to_bits(),
+                det.center.x.to_bits(),
+                det.center.y.to_bits(),
+                det.hamming,
+                det.perimeter_px.to_bits(),
             ));
         }
     }
@@ -383,18 +385,33 @@ fn load_baseline(path: &Path) -> RunData {
                 current_case = Some(name);
             }
             "DET" => {
-                let det: TagDetection = (
-                    parts[1].parse().expect("bad id"),
-                    [
-                        (parse_f32_hex(parts[2]), parse_f32_hex(parts[3])),
-                        (parse_f32_hex(parts[4]), parse_f32_hex(parts[5])),
-                        (parse_f32_hex(parts[6]), parse_f32_hex(parts[7])),
-                        (parse_f32_hex(parts[8]), parse_f32_hex(parts[9])),
+                let det = TagDetection {
+                    tag_id: parts[1].parse().expect("bad id"),
+                    corners: [
+                        PixelPoint {
+                            x: parse_f32_hex(parts[2]),
+                            y: parse_f32_hex(parts[3]),
+                        },
+                        PixelPoint {
+                            x: parse_f32_hex(parts[4]),
+                            y: parse_f32_hex(parts[5]),
+                        },
+                        PixelPoint {
+                            x: parse_f32_hex(parts[6]),
+                            y: parse_f32_hex(parts[7]),
+                        },
+                        PixelPoint {
+                            x: parse_f32_hex(parts[8]),
+                            y: parse_f32_hex(parts[9]),
+                        },
                     ],
-                    (parse_f32_hex(parts[10]), parse_f32_hex(parts[11])),
-                    parts[12].parse().expect("bad hamming"),
-                    parse_f32_hex(parts[13]),
-                );
+                    center: PixelPoint {
+                        x: parse_f32_hex(parts[10]),
+                        y: parse_f32_hex(parts[11]),
+                    },
+                    hamming: parts[12].parse().expect("bad hamming"),
+                    perimeter_px: parse_f32_hex(parts[13]),
+                };
                 let case = current_case.as_ref().expect("DET before CASE");
                 cases.get_mut(case).expect("missing case").push(det);
             }
@@ -410,13 +427,14 @@ fn load_baseline(path: &Path) -> RunData {
 }
 
 fn det_bit_exact(a: &TagDetection, b: &TagDetection) -> bool {
-    a.0 == b.0
-        && a.3 == b.3
-        && a.4.to_bits() == b.4.to_bits()
-        && a.2.0.to_bits() == b.2.0.to_bits()
-        && a.2.1.to_bits() == b.2.1.to_bits()
+    a.tag_id == b.tag_id
+        && a.hamming == b.hamming
+        && a.perimeter_px.to_bits() == b.perimeter_px.to_bits()
+        && a.center.x.to_bits() == b.center.x.to_bits()
+        && a.center.y.to_bits() == b.center.y.to_bits()
         && (0..4).all(|i| {
-            a.1[i].0.to_bits() == b.1[i].0.to_bits() && a.1[i].1.to_bits() == b.1[i].1.to_bits()
+            a.corners[i].x.to_bits() == b.corners[i].x.to_bits()
+                && a.corners[i].y.to_bits() == b.corners[i].y.to_bits()
         })
 }
 
@@ -481,8 +499,8 @@ fn compare_and_report(base: &RunData, cur: &RunData) -> bool {
             all_bit_exact = false;
         }
 
-        let mut base_ids: Vec<i32> = base_dets.iter().map(|d| d.0).collect();
-        let mut cur_ids: Vec<i32> = cur_dets.iter().map(|d| d.0).collect();
+        let mut base_ids: Vec<i32> = base_dets.iter().map(|d| d.tag_id).collect();
+        let mut cur_ids: Vec<i32> = cur_dets.iter().map(|d| d.tag_id).collect();
         base_ids.sort_unstable();
         cur_ids.sort_unstable();
         if base_ids == cur_ids {
@@ -519,16 +537,16 @@ fn compare_and_report(base: &RunData, cur: &RunData) -> bool {
                 if first_diffs.len() < 10 {
                     first_diffs.push(format!(
                         "{name}[{i}]: base_id={} cur_id={} base_ham={} cur_ham={}",
-                        b.0, c.0, b.3, c.3
+                        b.tag_id, c.tag_id, b.hamming, c.hamming
                     ));
                 }
             }
-            if b.3 != c.3 {
+            if b.hamming != c.hamming {
                 hamming_diffs += 1;
             }
             for k in 0..4 {
-                let dx = b.1[k].0 as f64 - c.1[k].0 as f64;
-                let dy = b.1[k].1 as f64 - c.1[k].1 as f64;
+                let dx = b.corners[k].x as f64 - c.corners[k].x as f64;
+                let dy = b.corners[k].y as f64 - c.corners[k].y as f64;
                 let dist = dx.hypot(dy);
                 if dist > max_corner_err {
                     max_corner_err = dist;
@@ -536,13 +554,13 @@ fn compare_and_report(base: &RunData, cur: &RunData) -> bool {
                 sum_sq_corner_err += dx * dx + dy * dy;
                 corner_count += 1;
             }
-            let cdx = b.2.0 as f64 - c.2.0 as f64;
-            let cdy = b.2.1 as f64 - c.2.1 as f64;
+            let cdx = b.center.x as f64 - c.center.x as f64;
+            let cdy = b.center.y as f64 - c.center.y as f64;
             let cdist = cdx.hypot(cdy);
             if cdist > max_center_err {
                 max_center_err = cdist;
             }
-            let perr = (b.4 as f64 - c.4 as f64).abs();
+            let perr = (b.perimeter_px as f64 - c.perimeter_px as f64).abs();
             if perr > max_perim_err {
                 max_perim_err = perr;
             }

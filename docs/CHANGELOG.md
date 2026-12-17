@@ -10,7 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Standalone, non-published C++ parity harness under `tools/cpp-parity/` (excluded from the root workspace and `cargo publish`, zero OpenCV dependency) that builds an external legacy Kaess AprilTags C++ checkout (`APRILTAG_CPP_REF_DIR` / `--cpp-ref-dir`) in a temporary target directory and runs full-field black-box checks (IDs, all 4 corners, cyclic corner-order shifts, center, Hamming distance, perimeter, and output order), Stage 0→9 white-box differential probing (`--stages`), and a 24-case synthetic boundary suite (`synthetic`).
 - Opt-in `parity-probe` Cargo feature (`default = []`) exposing `#[doc(hidden)]` Stage 0→9 probe capture for `tools/cpp-parity` without affecting default builds, public API, or ARM64 NEON paths.
-- Unit test `gridder_add_rejects_negative_and_non_finite_coordinates` locking negative/non-finite coordinate rejection against the reference `Gridder`.
+- Unit tests locking negative/non-finite `Gridder::add` rejection, `mod2pi_fast`/`Edge::edge_cost` bit-exact equivalence, `CompactEdge` packing/migration, and the `width > 4096` wide-edge fallback path.
+
+### Changed
+- Optimize Step 4/5 union-find memory layout and cache locality in pure Safe Rust: assign monotonic compact active-pixel IDs (`0..n_active`) via a 2-row rolling buffer, split union-find into hot 8-byte `UfNode` and cold 16-byte `RangeStats` AoS arrays, pack neighbor edges into 4-byte `CompactEdge(u32)` with seamless 8-byte fallback when `width > 4096` or a source active ID exceeds `1,048,575` (`n_active > 1,048,576`), avoid `mod2pi` divisions in the `[-2π, 2π]` fast path and `Edge::edge_cost` angle folding (retaining `theta_err / MAX_EDGE_COST` quantization) plus Step 5 integer division via incremental row tracking, and shrink cluster slot storage to active-pixel cardinality; verified bit-exact (`0` diff) against the 594-case `bench_accuracy` baseline.
 
 ### Fixed
 - Reject negative and non-finite coordinates in `Gridder::add` before casting to `usize`, preventing saturation into cell `(0, 0)` and matching legacy C++ `Gridder::add`.

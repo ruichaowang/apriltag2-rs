@@ -729,6 +729,23 @@ fn mod2pi(x: f32) -> f32 {
     x - two_pi * (x / two_pi).round()
 }
 
+/// 与 `mod2pi` 严格逐位等价的快速路径：利用 `TWO_PI = 2.0 * PI` 尾数精确倍增性质，
+/// 对常见区间 `[-2π, 2π]` 免除浮点除法与 `round`。
+#[inline(always)]
+fn mod2pi_fast(x: f32) -> f32 {
+    const PI: f32 = std::f32::consts::PI;
+    const TWO_PI: f32 = 2.0 * std::f32::consts::PI;
+    if x > -PI && x < PI {
+        x + 0.0
+    } else if (PI..=TWO_PI).contains(&x) {
+        x - TWO_PI
+    } else if (-TWO_PI..=-PI).contains(&x) {
+        x + TWO_PI
+    } else {
+        mod2pi(x)
+    }
+}
+
 /// 计算两点间欧氏距离的平方
 #[inline]
 fn dist2(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -1325,72 +1342,87 @@ fn compute_gradient(seg: &FloatImage, fim_mag: &mut FloatImage, fim_theta: &mut 
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UfNode {
+    parent: u32,
+    size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RangeStats {
+    tmin: f32,
+    tmax: f32,
+    mmin: f32,
+    mmax: f32,
+}
+
 /// 并查集，用于边缘像素聚类
 struct UnionFindSimple {
-    parent: Vec<u32>,
-    size: Vec<u32>,
+    nodes: Vec<UfNode>,
 }
 
 impl UnionFindSimple {
     fn new(n: usize) -> Self {
-        let mut uf = Self {
-            parent: Vec::new(),
-            size: Vec::new(),
-        };
+        let mut uf = Self { nodes: Vec::new() };
         uf.reset(n);
         uf
     }
 
     fn reset(&mut self, n: usize) {
-        self.parent.clear();
-        self.parent.extend(0..n as u32);
-        self.size.clear();
-        self.size.resize(n, 1);
+        self.nodes.clear();
+        self.nodes.extend((0..n as u32).map(|p| UfNode { parent: p, size: 1 }));
     }
 
-    /// Restore only the pixels touched by the previous frame. All nodes that can
-    /// be modified by merge or path compression are active pixels reported by
-    /// the raster pass, so the remaining nodes already hold identity state.
-    fn reset_active(&mut self, active: &[u32]) {
-        for &p in active {
-            let i = p as usize;
-            self.parent[i] = p;
-            self.size[i] = 1;
-        }
+    fn clear(&mut self) {
+        self.nodes.clear();
     }
 
+    #[inline(always)]
+    fn push_singleton(&mut self) -> u32 {
+        let id = self.nodes.len() as u32;
+        self.nodes.push(UfNode {
+            parent: id,
+            size: 1,
+        });
+        id
+    }
+
+    #[inline(always)]
     fn get_representative(&mut self, mut a: u32) -> u32 {
-        while self.parent[a as usize] != a {
-            let p = self.parent[a as usize];
-            let gp = self.parent[p as usize];
-            self.parent[a as usize] = gp;
+        while self.nodes[a as usize].parent != a {
+            let p = self.nodes[a as usize].parent;
+            let gp = self.nodes[p as usize].parent;
+            self.nodes[a as usize].parent = gp;
             a = gp;
         }
         a
     }
 
+    #[inline(always)]
     fn get_set_size(&self, a: u32) -> u32 {
-        self.size[a as usize]
+        self.nodes[a as usize].size
     }
 
-    #[inline]
+    #[inline(always)]
     fn connect_roots(&mut self, root_a: u32, root_b: u32) -> u32 {
-        debug_assert_eq!(self.parent[root_a as usize], root_a);
-        debug_assert_eq!(self.parent[root_b as usize], root_b);
+        debug_assert_eq!(self.nodes[root_a as usize].parent, root_a);
+        debug_assert_eq!(self.nodes[root_b as usize].parent, root_b);
         if root_a == root_b {
             return root_a;
         }
-        let sa = self.size[root_a as usize];
-        let sb = self.size[root_b as usize];
+        let sa = self.nodes[root_a as usize].size;
+        let sb = self.nodes[root_b as usize].size;
         if sa > sb {
             // a is larger — b joins a, return a (matches C++ asz > bsz branch)
-            self.parent[root_b as usize] = root_a;
-            self.size[root_a as usize] += sb;
+            self.nodes[root_b as usize].parent = root_a;
+            self.nodes[root_a as usize].size = sa + sb;
             root_a
         } else {
             // b is larger or equal — a joins b, return b (matches C++ else branch)
-            self.parent[root_a as usize] = root_b;
-            self.size[root_b as usize] += sa;
+            self.nodes[root_a as usize].parent = root_b;
+            self.nodes[root_b as usize].size = sb + sa;
             root_b
         }
     }
@@ -1400,9 +1432,35 @@ impl UnionFindSimple {
 // Edge
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct Edge {
-    pixel_idx_a: u32,
-    pixel_idx_b: u32,
+    aid_a: u32,
+    aid_b: u32,
+}
+
+#[derive(Clone, Copy)]
+struct CompactEdge(u32);
+
+impl CompactEdge {
+    const DELTA_BITS: u32 = 12;
+    const DELTA_MASK: u32 = (1 << Self::DELTA_BITS) - 1;
+    const MAX_AID: u32 = (1 << (32 - Self::DELTA_BITS)) - 1;
+    const MAX_WIDTH: usize = (Self::DELTA_MASK as usize) + 1;
+
+    #[inline(always)]
+    fn pack(aid_a: u32, aid_b: u32) -> Self {
+        let delta = aid_b - aid_a;
+        debug_assert!(aid_a <= Self::MAX_AID);
+        debug_assert!(delta <= Self::DELTA_MASK);
+        Self((aid_a << Self::DELTA_BITS) | delta)
+    }
+
+    #[inline(always)]
+    fn unpack(self) -> (u32, u32) {
+        let a = self.0 >> Self::DELTA_BITS;
+        let b = a + (self.0 & Self::DELTA_MASK);
+        (a, b)
+    }
 }
 
 impl Edge {
@@ -1412,121 +1470,128 @@ impl Edge {
     const THETA_THRESH: f32 = 100.0;
     const MAG_THRESH: f32 = 1200.0;
 
-    #[inline]
+    /// 要求 `theta0, theta1 ∈ [-π, π]`（由 `atan2` 保证），从而 `|theta1 - theta0| <= 2π`。
+    #[inline(always)]
     fn edge_cost(theta0: f32, theta1: f32) -> Option<usize> {
-        let theta_err = mod2pi(theta1 - theta0).abs();
+        const PI: f32 = std::f32::consts::PI;
+        const TWO_PI: f32 = 2.0 * std::f32::consts::PI;
+        let mut theta_err = (theta1 - theta0).abs();
+        debug_assert!(theta_err <= TWO_PI || theta_err.is_nan());
+        if theta_err >= PI {
+            theta_err = TWO_PI - theta_err;
+        }
         if theta_err > Self::MAX_EDGE_COST {
             return None;
         }
         Some(((theta_err / Self::MAX_EDGE_COST) * Self::WEIGHT_SCALE as f32) as usize)
     }
 
-    #[inline(always)]
-    fn try_push_edge(
-        theta0: f32,
-        this: u32,
-        nb: usize,
-        theta: &[f32],
-        mag: &[f32],
-        buckets: &mut [Vec<Edge>; Edge::WEIGHT_SCALE + 1],
+    fn migrate_compact_to_wide(
+        compact: &mut [Vec<CompactEdge>; Edge::WEIGHT_SCALE + 1],
+        wide: &mut [Vec<Edge>; Edge::WEIGHT_SCALE + 1],
     ) {
-        // Check neighbor magnitude before reading theta: `fim_theta` is only written
-        // for pixels with `mag >= MIN_MAG` and is not zeroed between frames.
-        if mag[nb] < Self::MIN_MAG {
+        for (cb, wb) in compact.iter_mut().zip(wide.iter_mut()) {
+            wb.reserve(cb.len());
+            for e in cb.drain(..) {
+                let (aid_a, aid_b) = e.unpack();
+                wb.push(Edge { aid_a, aid_b });
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn try_push_edge_compact(
+        theta0: f32,
+        aid_a: u32,
+        nb_aid: u32,
+        nb_theta: f32,
+        buckets: &mut [Vec<CompactEdge>; Edge::WEIGHT_SCALE + 1],
+    ) {
+        if nb_aid == u32::MAX {
             return;
         }
-        if let Some(c) = Self::edge_cost(theta0, theta[nb]) {
+        if let Some(c) = Self::edge_cost(theta0, nb_theta) {
+            buckets[c].push(CompactEdge::pack(aid_a, nb_aid));
+        }
+    }
+
+    #[inline(always)]
+    fn try_push_edge_wide(
+        theta0: f32,
+        aid_a: u32,
+        nb_aid: u32,
+        nb_theta: f32,
+        buckets: &mut [Vec<Edge>; Edge::WEIGHT_SCALE + 1],
+    ) {
+        if nb_aid == u32::MAX {
+            return;
+        }
+        if let Some(c) = Self::edge_cost(theta0, nb_theta) {
             buckets[c].push(Edge {
-                pixel_idx_a: this,
-                pixel_idx_b: nb as u32,
+                aid_a,
+                aid_b: nb_aid,
             });
         }
     }
 
-    #[inline]
-    fn calc_edges(
-        theta0: f32,
-        x: usize,
-        y: usize,
-        theta: &FloatImage,
-        mag: &FloatImage,
-        buckets: &mut [Vec<Edge>; Edge::WEIGHT_SCALE + 1],
-    ) {
-        let w = theta.width();
-        let row = y * w;
-        let next_row = row + w;
-        let this = (row + x) as u32;
-        Self::try_push_edge(theta0, this, row + x + 1, &theta.data, &mag.data, buckets);
-        Self::try_push_edge(theta0, this, next_row + x, &theta.data, &mag.data, buckets);
-        Self::try_push_edge(
-            theta0,
-            this,
-            next_row + x + 1,
-            &theta.data,
-            &mag.data,
-            buckets,
-        );
-        if x > 0 {
-            Self::try_push_edge(
-                theta0,
-                this,
-                next_row + x - 1,
-                &theta.data,
-                &mag.data,
-                buckets,
-            );
+    #[inline(always)]
+    fn merge_pair(aid_a: u32, aid_b: u32, uf: &mut UnionFindSimple, stats: &mut [RangeStats]) {
+        let two_pi = 2.0 * std::f32::consts::PI;
+        let ida = uf.get_representative(aid_a);
+        let idb = uf.get_representative(aid_b);
+        if ida == idb {
+            return;
+        }
+        let sza = uf.get_set_size(ida);
+        let szb = uf.get_set_size(idb);
+        let ia = ida as usize;
+        let ib = idb as usize;
+        let sa = stats[ia];
+        let sb = stats[ib];
+        // Two-argument mod2pi: ref + mod2pi(v - ref), then subtract b_center
+        // matches C++: bshift = MathUtil::mod2pi(a_center, b_center) - b_center
+        let a_center = (sa.tmin + sa.tmax) * 0.5;
+        let b_center = (sb.tmin + sb.tmax) * 0.5;
+        let bshift = a_center + mod2pi_fast(b_center - a_center) - b_center;
+        let mut tmaxab = sa.tmax.max(sb.tmax + bshift);
+        let tminab = sa.tmin.min(sb.tmin + bshift);
+        if tmaxab - tminab > two_pi {
+            tmaxab = tminab + two_pi;
+        }
+        let mminab = sa.mmin.min(sb.mmin);
+        let mmaxab = sa.mmax.max(sb.mmax);
+        let costab = tmaxab - tminab;
+        let costa = sa.tmax - sa.tmin;
+        let costb = sb.tmax - sb.tmin;
+        let sz_sum = (sza + szb) as f32;
+        if costab <= costa.min(costb) + Self::THETA_THRESH / sz_sum
+            && (mmaxab - mminab)
+                <= (sa.mmax - sa.mmin).min(sb.mmax - sb.mmin) + Self::MAG_THRESH / sz_sum
+        {
+            let idab = uf.connect_roots(ida, idb) as usize;
+            stats[idab] = RangeStats {
+                tmin: tminab,
+                tmax: tmaxab,
+                mmin: mminab,
+                mmax: mmaxab,
+            };
         }
     }
 
-    fn merge_edges(
-        edges: &[Edge],
+    fn merge_edges_compact(
+        edges: &[CompactEdge],
         uf: &mut UnionFindSimple,
-        tmin: &mut [f32],
-        tmax: &mut [f32],
-        mmin: &mut [f32],
-        mmax: &mut [f32],
+        stats: &mut [RangeStats],
     ) {
-        let two_pi = 2.0 * std::f32::consts::PI;
-        for e in edges {
-            let ida = uf.get_representative(e.pixel_idx_a);
-            let idb = uf.get_representative(e.pixel_idx_b);
-            if ida == idb {
-                continue;
-            }
-            let sza = uf.get_set_size(ida);
-            let szb = uf.get_set_size(idb);
-            let ia = ida as usize;
-            let ib = idb as usize;
-            let tmina = tmin[ia];
-            let tmaxa = tmax[ia];
-            let tminb = tmin[ib];
-            let tmaxb = tmax[ib];
-            // Two-argument mod2pi: ref + mod2pi(v - ref), then subtract b_center
-            // matches C++: bshift = MathUtil::mod2pi(a_center, b_center) - b_center
-            let a_center = (tmina + tmaxa) / 2.0;
-            let b_center = (tminb + tmaxb) / 2.0;
-            let bshift = a_center + mod2pi(b_center - a_center) - b_center;
-            let mut tmaxab = tmaxa.max(tmaxb + bshift);
-            let tminab = tmina.min(tminb + bshift);
-            if tmaxab - tminab > two_pi {
-                tmaxab = tminab + two_pi;
-            }
-            let mminab = mmin[ia].min(mmin[ib]);
-            let mmaxab = mmax[ia].max(mmax[ib]);
-            let costab = tmaxab - tminab;
-            let costa = tmaxa - tmina;
-            let costb = tmaxb - tminb;
-            let sz_sum = (sza + szb) as f32;
-            if costab <= costa.min(costb) + Self::THETA_THRESH / sz_sum
-                && (mmaxab - mminab)
-                    <= (mmax[ia] - mmin[ia]).min(mmax[ib] - mmin[ib]) + Self::MAG_THRESH / sz_sum
-            {
-                let idab = uf.connect_roots(ida, idb) as usize;
-                tmin[idab] = tminab;
-                tmax[idab] = tmaxab;
-                mmin[idab] = mminab;
-                mmax[idab] = mmaxab;
-            }
+        for &e in edges {
+            let (aid_a, aid_b) = e.unpack();
+            Self::merge_pair(aid_a, aid_b, uf, stats);
+        }
+    }
+
+    fn merge_edges_wide(edges: &[Edge], uf: &mut UnionFindSimple, stats: &mut [RangeStats]) {
+        for &e in edges {
+            Self::merge_pair(e.aid_a, e.aid_b, uf, stats);
         }
     }
 }
@@ -2806,26 +2871,35 @@ impl TagFamily {
 #[derive(Default)]
 struct Clusters {
     slots: Vec<u32>,
+    slot_aids: Vec<u32>,
     ranges: Vec<(u32, std::ops::Range<usize>)>,
     points: Vec<XYWeight>,
 }
 
 impl Clusters {
-    fn reset(&mut self, pixels: usize) {
-        for (root, _) in self.ranges.drain(..) {
-            self.slots[root as usize] = u32::MAX;
+    fn reset(&mut self) {
+        for aid in self.slot_aids.drain(..) {
+            self.slots[aid as usize] = u32::MAX;
         }
-        self.slots.resize(pixels, u32::MAX);
+        self.ranges.clear();
         self.points.clear();
     }
 
+    fn ensure_slots(&mut self, n_active: usize) {
+        if self.slots.len() < n_active {
+            self.slots.resize(n_active, u32::MAX);
+        }
+    }
+
     // 并查集给出该簇的成员数，每个扫描到的像素只写一次。
-    fn push(&mut self, root: u32, capacity: usize, point: XYWeight) {
-        let slot = &mut self.slots[root as usize];
+    #[inline(always)]
+    fn push(&mut self, rep_aid: u32, root_px: u32, capacity: usize, point: XYWeight) {
+        let slot = &mut self.slots[rep_aid as usize];
         if *slot == u32::MAX {
             *slot = self.ranges.len() as u32;
+            self.slot_aids.push(rep_aid);
             let start = self.points.len();
-            self.ranges.push((root, start..start));
+            self.ranges.push((root_px, start..start));
             self.points.resize(start + capacity, XYWeight::default());
         }
         let range = &mut self.ranges[*slot as usize].1;
@@ -2842,11 +2916,15 @@ struct DetectorScratch {
     gauss_rows: Vec<f32>,
     uf: UnionFindSimple,
     active_pixels: Vec<u32>,
-    tmin: Vec<f32>,
-    tmax: Vec<f32>,
-    mmin: Vec<f32>,
-    mmax: Vec<f32>,
-    edge_buckets: [Vec<Edge>; Edge::WEIGHT_SCALE + 1],
+    stats: Vec<RangeStats>,
+    row_aid_curr: Vec<u32>,
+    row_aid_next: Vec<u32>,
+    row_theta_curr: Vec<f32>,
+    row_theta_next: Vec<f32>,
+    row_xs_curr: Vec<u32>,
+    row_xs_next: Vec<u32>,
+    edge_buckets: [Vec<CompactEdge>; Edge::WEIGHT_SCALE + 1],
+    wide_edge_buckets: [Vec<Edge>; Edge::WEIGHT_SCALE + 1],
     clusters: Clusters,
     segments: Vec<Segment>,
     gridder: Gridder,
@@ -2866,11 +2944,15 @@ impl DetectorScratch {
             gauss_rows: Vec::new(),
             uf: UnionFindSimple::new(0),
             active_pixels: Vec::new(),
-            tmin: Vec::new(),
-            tmax: Vec::new(),
-            mmin: Vec::new(),
-            mmax: Vec::new(),
+            stats: Vec::new(),
+            row_aid_curr: Vec::new(),
+            row_aid_next: Vec::new(),
+            row_theta_curr: Vec::new(),
+            row_theta_next: Vec::new(),
+            row_xs_curr: Vec::new(),
+            row_xs_next: Vec::new(),
             edge_buckets: std::array::from_fn(|_| Vec::new()),
+            wide_edge_buckets: std::array::from_fn(|_| Vec::new()),
             clusters: Clusters::default(),
             segments: Vec::new(),
             gridder: Gridder::new(),
@@ -2882,35 +2964,32 @@ impl DetectorScratch {
     }
 
     fn prepare(&mut self, width: usize, height: usize) {
-        let npixels = width * height;
         // `fim_theta` is written by `compute_gradient` for every pixel with `mag >= MIN_MAG`
         // and only read after checking `mag >= MIN_MAG`, so full-frame zeroing is unnecessary.
         self.fim_theta.resize(width, height);
         // `compute_gradient` overwrites every interior pixel (`1..w-1, 1..h-1`) of `fim_mag`,
         // so only the 1px outer border (or full image when w < 3 || h < 3) needs zeroing.
         self.fim_mag.resize_zero_border(width, height);
-        // Full re-initialization is only needed when the pixel count changes;
-        // otherwise reset the pixels that participated in the previous frame.
-        if self.uf.parent.len() != npixels || self.uf.size.len() != npixels {
-            self.uf.reset(npixels);
-        } else {
-            self.uf.reset_active(&self.active_pixels);
-        }
+        // Compact active-ID arrays are populated sequentially in Step 4a, avoiding
+        // full-frame allocation and per-pixel sparse reset across frames.
+        self.uf.clear();
         self.active_pixels.clear();
-        // `tmin`/`tmax`/`mmin`/`mmax` are initialized per active edge pixel in Step 4
-        // before any `merge_edges` access; avoid redundant full-frame zeroing across frames.
-        if self.tmin.len() < npixels {
-            self.tmin.resize(npixels, 0.0);
-            self.tmax.resize(npixels, 0.0);
-            self.mmin.resize(npixels, 0.0);
-            self.mmax.resize(npixels, 0.0);
+        self.stats.clear();
+        if self.row_aid_curr.len() < width {
+            self.row_aid_curr.resize(width, u32::MAX);
+            self.row_aid_next.resize(width, u32::MAX);
+            self.row_theta_curr.resize(width, 0.0);
+            self.row_theta_next.resize(width, 0.0);
         }
 
         for bucket in &mut self.edge_buckets {
             bucket.clear();
         }
+        for bucket in &mut self.wide_edge_buckets {
+            bucket.clear();
+        }
 
-        self.clusters.reset(npixels);
+        self.clusters.reset();
         self.segments.clear();
         self.child_additions.clear();
         self.quads.clear();
@@ -3143,7 +3222,11 @@ impl StageProbe {
         }
     }
 
-    fn capture_stage3(&mut self, buckets: &[Vec<Edge>; Edge::WEIGHT_SCALE + 1]) {
+    fn capture_stage3_compact(
+        &mut self,
+        buckets: &[Vec<CompactEdge>; Edge::WEIGHT_SCALE + 1],
+        active_pixels: &[u32],
+    ) {
         let mut hash = PARITY_FNV_OFFSET;
         let mut count = 0usize;
         self.edge_bucket_counts.clear();
@@ -3151,10 +3234,37 @@ impl StageProbe {
         for (cost, bucket) in buckets.iter().enumerate() {
             self.edge_bucket_counts.push(bucket.len());
             count += bucket.len();
-            for edge in bucket {
+            for &edge in bucket {
+                let (aid_a, aid_b) = edge.unpack();
+                let pixel_idx_a = active_pixels[aid_a as usize];
+                let pixel_idx_b = active_pixels[aid_b as usize];
                 hash = parity_hash_u32(hash, cost as u32);
-                hash = parity_hash_u32(hash, edge.pixel_idx_a);
-                hash = parity_hash_u32(hash, edge.pixel_idx_b);
+                hash = parity_hash_u32(hash, pixel_idx_a);
+                hash = parity_hash_u32(hash, pixel_idx_b);
+            }
+        }
+        self.edge_count = count;
+        self.edge_hash = hash;
+    }
+
+    fn capture_stage3_wide(
+        &mut self,
+        buckets: &[Vec<Edge>; Edge::WEIGHT_SCALE + 1],
+        active_pixels: &[u32],
+    ) {
+        let mut hash = PARITY_FNV_OFFSET;
+        let mut count = 0usize;
+        self.edge_bucket_counts.clear();
+        self.edge_bucket_counts.reserve(buckets.len());
+        for (cost, bucket) in buckets.iter().enumerate() {
+            self.edge_bucket_counts.push(bucket.len());
+            count += bucket.len();
+            for &edge in bucket {
+                let pixel_idx_a = active_pixels[edge.aid_a as usize];
+                let pixel_idx_b = active_pixels[edge.aid_b as usize];
+                hash = parity_hash_u32(hash, cost as u32);
+                hash = parity_hash_u32(hash, pixel_idx_a);
+                hash = parity_hash_u32(hash, pixel_idx_b);
             }
         }
         self.edge_count = count;
@@ -3359,6 +3469,16 @@ impl AprilTag2Detector {
         height: usize,
         stride: usize,
     ) -> Vec<TagDetection> {
+        self.detect_impl_inner::<{ CompactEdge::MAX_AID }>(gray_data, width, height, stride)
+    }
+
+    fn detect_impl_inner<const MAX_COMPACT_AID: u32>(
+        &mut self,
+        gray_data: &[u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Vec<TagDetection> {
         if width == 0
             || height == 0
             || stride < width
@@ -3408,67 +3528,228 @@ impl AprilTag2Detector {
         #[cfg(feature = "parity-probe")]
         stage_probe.capture_stage2(&scratch.fim_mag, &scratch.fim_theta);
 
-        // Step 4: Union-Find edge extraction
-        for y in 0..h.saturating_sub(1) {
-            for x in 0..w.saturating_sub(1) {
-                let mag0 = scratch.fim_mag.get(x, y);
-                if mag0 < Edge::MIN_MAG {
-                    continue;
+        // Step 4: Union-Find edge extraction with compact active-pixel IDs.
+        // Outer 1px border of `fim_mag` is strictly 0.0 (< MIN_MAG), so active
+        // pixels and valid neighbor edges only live in interior `1..w-1, 1..h-1`.
+        let mut use_wide_edges = w > CompactEdge::MAX_WIDTH;
+        if w >= 3 && h >= 3 {
+            #[inline]
+            #[allow(clippy::too_many_arguments)]
+            fn scan_active_row(
+                y: usize,
+                w: usize,
+                mag_data: &[f32],
+                theta_data: &[f32],
+                active_pixels: &mut Vec<u32>,
+                uf: &mut UnionFindSimple,
+                stats: &mut Vec<RangeStats>,
+                row_aid: &mut [u32],
+                row_theta: &mut [f32],
+                row_xs: &mut Vec<u32>,
+            ) {
+                row_xs.clear();
+                let row_base = y * w;
+                let mag_row = &mag_data[row_base..row_base + w];
+                let theta_row = &theta_data[row_base..row_base + w];
+                for x in 1..w - 1 {
+                    let mag0 = mag_row[x];
+                    if mag0 < Edge::MIN_MAG {
+                        continue;
+                    }
+                    let theta0 = theta_row[x];
+                    let aid = uf.push_singleton();
+                    active_pixels.push((row_base + x) as u32);
+                    stats.push(RangeStats {
+                        tmin: theta0,
+                        tmax: theta0,
+                        mmin: mag0,
+                        mmax: mag0,
+                    });
+                    row_aid[x] = aid;
+                    row_theta[x] = theta0;
+                    row_xs.push(x as u32);
                 }
-                let idx = y * w + x;
-                scratch.active_pixels.push(idx as u32);
-                scratch.mmax[idx] = mag0;
-                scratch.mmin[idx] = mag0;
-                let theta0 = scratch.fim_theta.get(x, y);
-                scratch.tmin[idx] = theta0;
-                scratch.tmax[idx] = theta0;
-                Edge::calc_edges(
-                    theta0,
-                    x,
-                    y,
-                    &scratch.fim_theta,
-                    &scratch.fim_mag,
-                    &mut scratch.edge_buckets,
-                );
             }
+
+            scan_active_row(
+                1,
+                w,
+                &scratch.fim_mag.data,
+                &scratch.fim_theta.data,
+                &mut scratch.active_pixels,
+                &mut scratch.uf,
+                &mut scratch.stats,
+                &mut scratch.row_aid_curr,
+                &mut scratch.row_theta_curr,
+                &mut scratch.row_xs_curr,
+            );
+
+            for y in 1..h - 1 {
+                if y + 1 < h - 1 {
+                    scan_active_row(
+                        y + 1,
+                        w,
+                        &scratch.fim_mag.data,
+                        &scratch.fim_theta.data,
+                        &mut scratch.active_pixels,
+                        &mut scratch.uf,
+                        &mut scratch.stats,
+                        &mut scratch.row_aid_next,
+                        &mut scratch.row_theta_next,
+                        &mut scratch.row_xs_next,
+                    );
+                } else {
+                    scratch.row_xs_next.clear();
+                }
+
+                if !use_wide_edges
+                    && scratch
+                        .row_xs_curr
+                        .last()
+                        .is_some_and(|&lx| scratch.row_aid_curr[lx as usize] > MAX_COMPACT_AID)
+                {
+                    Edge::migrate_compact_to_wide(
+                        &mut scratch.edge_buckets,
+                        &mut scratch.wide_edge_buckets,
+                    );
+                    use_wide_edges = true;
+                }
+
+                let aid_curr = &scratch.row_aid_curr[..w];
+                let theta_curr = &scratch.row_theta_curr[..w];
+                let aid_next = &scratch.row_aid_next[..w];
+                let theta_next = &scratch.row_theta_next[..w];
+                if !use_wide_edges {
+                    for &x_u32 in &scratch.row_xs_curr {
+                        let x = x_u32 as usize;
+                        let aid = aid_curr[x];
+                        let theta0 = theta_curr[x];
+                        Edge::try_push_edge_compact(
+                            theta0,
+                            aid,
+                            aid_curr[x + 1],
+                            theta_curr[x + 1],
+                            &mut scratch.edge_buckets,
+                        );
+                        Edge::try_push_edge_compact(
+                            theta0,
+                            aid,
+                            aid_next[x],
+                            theta_next[x],
+                            &mut scratch.edge_buckets,
+                        );
+                        Edge::try_push_edge_compact(
+                            theta0,
+                            aid,
+                            aid_next[x + 1],
+                            theta_next[x + 1],
+                            &mut scratch.edge_buckets,
+                        );
+                        Edge::try_push_edge_compact(
+                            theta0,
+                            aid,
+                            aid_next[x - 1],
+                            theta_next[x - 1],
+                            &mut scratch.edge_buckets,
+                        );
+                    }
+                } else {
+                    for &x_u32 in &scratch.row_xs_curr {
+                        let x = x_u32 as usize;
+                        let aid = aid_curr[x];
+                        let theta0 = theta_curr[x];
+                        Edge::try_push_edge_wide(
+                            theta0,
+                            aid,
+                            aid_curr[x + 1],
+                            theta_curr[x + 1],
+                            &mut scratch.wide_edge_buckets,
+                        );
+                        Edge::try_push_edge_wide(
+                            theta0,
+                            aid,
+                            aid_next[x],
+                            theta_next[x],
+                            &mut scratch.wide_edge_buckets,
+                        );
+                        Edge::try_push_edge_wide(
+                            theta0,
+                            aid,
+                            aid_next[x + 1],
+                            theta_next[x + 1],
+                            &mut scratch.wide_edge_buckets,
+                        );
+                        Edge::try_push_edge_wide(
+                            theta0,
+                            aid,
+                            aid_next[x - 1],
+                            theta_next[x - 1],
+                            &mut scratch.wide_edge_buckets,
+                        );
+                    }
+                }
+
+                for &x_u32 in &scratch.row_xs_curr {
+                    scratch.row_aid_curr[x_u32 as usize] = u32::MAX;
+                }
+                std::mem::swap(&mut scratch.row_aid_curr, &mut scratch.row_aid_next);
+                std::mem::swap(&mut scratch.row_theta_curr, &mut scratch.row_theta_next);
+                std::mem::swap(&mut scratch.row_xs_curr, &mut scratch.row_xs_next);
+            }
+
+            for &x_u32 in &scratch.row_xs_curr {
+                scratch.row_aid_curr[x_u32 as usize] = u32::MAX;
+            }
+            scratch.row_xs_curr.clear();
         }
         // 按整数代价从低到高合并，同代价的边保持像素扫描顺序。
-        for bucket in &scratch.edge_buckets {
-            Edge::merge_edges(
-                bucket,
-                &mut scratch.uf,
-                &mut scratch.tmin,
-                &mut scratch.tmax,
-                &mut scratch.mmin,
-                &mut scratch.mmax,
-            );
+        if !use_wide_edges {
+            for bucket in &scratch.edge_buckets {
+                Edge::merge_edges_compact(bucket, &mut scratch.uf, &mut scratch.stats);
+            }
+            #[cfg(feature = "parity-probe")]
+            stage_probe.capture_stage3_compact(&scratch.edge_buckets, &scratch.active_pixels);
+        } else {
+            for bucket in &scratch.wide_edge_buckets {
+                Edge::merge_edges_wide(bucket, &mut scratch.uf, &mut scratch.stats);
+            }
+            #[cfg(feature = "parity-probe")]
+            stage_probe.capture_stage3_wide(&scratch.wide_edge_buckets, &scratch.active_pixels);
         }
-        #[cfg(feature = "parity-probe")]
-        stage_probe.capture_stage3(&scratch.edge_buckets);
 
         // Step 5: Collect cluster statistics
         let min_seg_size = 4u32; // matches C++ Segment::minimumSegmentSize = 4
-        // Active pixels were pushed in raster (y, x) order during Step 4. Every
-        // pixel not listed here never reached `Edge::MIN_MAG`, was never linked
-        // by an edge, and keeps the identity union-find state that Step 5 skipped.
-        for &idx_u32 in &scratch.active_pixels {
-            let idx = idx_u32 as usize;
-            if scratch.uf.parent[idx] == idx_u32 && scratch.uf.size[idx] < min_seg_size {
+        scratch.clusters.ensure_slots(scratch.active_pixels.len());
+        // Active pixels were pushed in raster (y, x) order during Step 4.
+        let mut cur_y = 0usize;
+        let mut row_start = 0usize;
+        let mut next_row_start = w;
+        for (aid, &idx_u32) in scratch.active_pixels.iter().enumerate() {
+            let aid_u32 = aid as u32;
+            let node = scratch.uf.nodes[aid];
+            if node.parent == aid_u32 && node.size < min_seg_size {
                 continue;
             }
-            let rep = scratch.uf.get_representative(idx_u32);
-            let size = scratch.uf.get_set_size(rep);
+            let rep_aid = scratch.uf.get_representative(aid_u32);
+            let size = scratch.uf.get_set_size(rep_aid);
             if size < min_seg_size {
                 continue;
             }
-            let x = idx % w;
-            let y = idx / w;
+            let idx = idx_u32 as usize;
+            while idx >= next_row_start {
+                cur_y += 1;
+                row_start = next_row_start;
+                next_row_start += w;
+            }
+            let x = idx - row_start;
+            let root_px = scratch.active_pixels[rep_aid as usize];
             scratch.clusters.push(
-                rep,
+                rep_aid,
+                root_px,
                 size as usize,
                 XYWeight {
                     x: x as f32,
-                    y: y as f32,
+                    y: cur_y as f32,
                     w: scratch.fim_mag.data[idx],
                 },
             );
@@ -4270,18 +4551,21 @@ mod tests {
             let cold = AprilTag2Detector::new().detect_on_gray(&img, w, h);
             assert_detections_bit_exact(&reused, &cold);
 
-            // Every node outside the current active set must keep identity state.
-            let active = &detector.scratch.active_pixels;
-            let mut is_active = vec![false; w * h];
-            for &idx in active {
-                is_active[idx as usize] = true;
-            }
-            for (i, &a) in is_active.iter().enumerate() {
-                if !a {
-                    assert_eq!(detector.scratch.uf.parent[i], i as u32);
-                    assert_eq!(detector.scratch.uf.size[i], 1);
-                }
-            }
+            // Compact union-find only allocates nodes for active pixels, and rolling row maps are clean.
+            assert_eq!(
+                detector.scratch.uf.nodes.len(),
+                detector.scratch.active_pixels.len()
+            );
+            assert!(
+                detector.scratch.row_aid_curr[..w]
+                    .iter()
+                    .all(|&v| v == u32::MAX)
+            );
+            assert!(
+                detector.scratch.row_aid_next[..w]
+                    .iter()
+                    .all(|&v| v == u32::MAX)
+            );
         }
 
         // Black frame after a high-contrast striped frame must not inherit stale union-find links.
@@ -4304,22 +4588,17 @@ mod tests {
             AprilTag2Detector::new().detect_on_gray(&textured, w, h)
         );
         assert!(!detector.scratch.active_pixels.is_empty());
-        assert!(detector.scratch.uf.size.iter().any(|&s| s >= 4));
+        assert!(detector.scratch.uf.nodes.iter().any(|n| n.size >= 4));
 
         let black = vec![0u8; w * h];
         assert!(detector.detect_on_gray(&black, w, h).is_empty());
         assert!(detector.scratch.active_pixels.is_empty());
-        for (i, (&parent, &size)) in detector
-            .scratch
-            .uf
-            .parent
-            .iter()
-            .zip(detector.scratch.uf.size.iter())
-            .enumerate()
-        {
-            assert_eq!(parent, i as u32, "stale parent at {i}");
-            assert_eq!(size, 1, "stale size at {i}");
-        }
+        assert!(detector.scratch.uf.nodes.is_empty());
+        assert!(
+            detector.scratch.row_aid_curr[..w]
+                .iter()
+                .all(|&v| v == u32::MAX)
+        );
         assert_eq!(
             detector.detect_on_gray(&black, w, h),
             AprilTag2Detector::new().detect_on_gray(&black, w, h)
@@ -4689,6 +4968,230 @@ mod tests {
         for y in 0..h {
             assert_eq!(detector.scratch.fim_mag.get(0, y).to_bits(), 0);
             assert_eq!(detector.scratch.fim_mag.get(w - 1, y).to_bits(), 0);
+        }
+    }
+
+    #[test]
+    fn mod2pi_fast_and_edge_cost_match_reference_bit_exact() {
+        const PI: f32 = std::f32::consts::PI;
+        const TWO_PI: f32 = 2.0 * std::f32::consts::PI;
+        let critical = [
+            0.0f32,
+            -0.0f32,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            PI.next_down(),
+            PI,
+            PI.next_up(),
+            (-PI).next_down(),
+            -PI,
+            (-PI).next_up(),
+            TWO_PI.next_down(),
+            TWO_PI,
+            TWO_PI.next_up(),
+            (-TWO_PI).next_down(),
+            -TWO_PI,
+            (-TWO_PI).next_up(),
+            3.0 * PI,
+            -3.0 * PI,
+            100.0,
+            -100.0,
+        ];
+        for &x in &critical {
+            assert_eq!(
+                mod2pi_fast(x).to_bits(),
+                mod2pi(x).to_bits(),
+                "mod2pi_fast bit mismatch for {x:?}"
+            );
+        }
+        assert!(mod2pi_fast(f32::NAN).is_nan());
+        assert!(mod2pi_fast(f32::INFINITY).is_nan());
+        assert!(mod2pi_fast(f32::NEG_INFINITY).is_nan());
+
+        // Dense grid over [-2pi, 2pi]
+        let steps = 4096usize;
+        for i in 0..=steps {
+            let x = -TWO_PI + (2.0 * TWO_PI) * (i as f32 / steps as f32);
+            assert_eq!(
+                mod2pi_fast(x).to_bits(),
+                mod2pi(x).to_bits(),
+                "mod2pi_fast mismatch at step {i} ({x:?})"
+            );
+        }
+
+        // Verify Edge::edge_cost matches `mod2pi(theta1 - theta0).abs()` across [-pi, pi]^2
+        let angles = [
+            -PI,
+            (-PI).next_up(),
+            -PI + Edge::MAX_EDGE_COST,
+            -PI / 2.0,
+            -Edge::MAX_EDGE_COST,
+            -0.0,
+            0.0,
+            Edge::MAX_EDGE_COST.next_down(),
+            Edge::MAX_EDGE_COST,
+            Edge::MAX_EDGE_COST.next_up(),
+            PI / 2.0,
+            PI - Edge::MAX_EDGE_COST,
+            PI.next_down(),
+            PI,
+        ];
+        for &t0 in &angles {
+            for &t1 in &angles {
+                let ref_err = mod2pi(t1 - t0).abs();
+                let expected = if ref_err > Edge::MAX_EDGE_COST {
+                    None
+                } else {
+                    Some(((ref_err / Edge::MAX_EDGE_COST) * Edge::WEIGHT_SCALE as f32) as usize)
+                };
+                assert_eq!(
+                    Edge::edge_cost(t0, t1),
+                    expected,
+                    "edge_cost mismatch for t0={t0:?}, t1={t1:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_edge_pack_unpack_and_migration_preserve_order() {
+        let boundary_pairs = [
+            (0u32, 1u32),
+            (0, CompactEdge::DELTA_MASK),
+            (12345, 12345 + 1920),
+            (CompactEdge::MAX_AID, CompactEdge::MAX_AID + 1),
+            (
+                CompactEdge::MAX_AID,
+                CompactEdge::MAX_AID + CompactEdge::DELTA_MASK,
+            ),
+        ];
+        for (a, b) in boundary_pairs {
+            let packed = CompactEdge::pack(a, b);
+            assert_eq!(packed.unpack(), (a, b));
+        }
+
+        let mut compact: [Vec<CompactEdge>; Edge::WEIGHT_SCALE + 1] =
+            std::array::from_fn(|_| Vec::new());
+        let mut wide: [Vec<Edge>; Edge::WEIGHT_SCALE + 1] = std::array::from_fn(|_| Vec::new());
+        compact[0].push(CompactEdge::pack(10, 11));
+        compact[0].push(CompactEdge::pack(10, 200));
+        compact[50].push(CompactEdge::pack(
+            CompactEdge::MAX_AID,
+            CompactEdge::MAX_AID + CompactEdge::DELTA_MASK,
+        ));
+        compact[100].push(CompactEdge::pack(0, 4095));
+
+        Edge::migrate_compact_to_wide(&mut compact, &mut wide);
+        assert!(compact.iter().all(Vec::is_empty));
+        assert_eq!(wide[0].len(), 2);
+        assert_eq!((wide[0][0].aid_a, wide[0][0].aid_b), (10, 11));
+        assert_eq!((wide[0][1].aid_a, wide[0][1].aid_b), (10, 200));
+        assert_eq!(wide[50].len(), 1);
+        assert_eq!(
+            (wide[50][0].aid_a, wide[50][0].aid_b),
+            (
+                CompactEdge::MAX_AID,
+                CompactEdge::MAX_AID + CompactEdge::DELTA_MASK
+            )
+        );
+        assert_eq!(wide[100].len(), 1);
+        assert_eq!((wide[100][0].aid_a, wide[100][0].aid_b), (0, 4095));
+    }
+
+    #[test]
+    fn wide_edge_fallback_and_dimension_transitions_match_compact_path() {
+        // Render Tag36h11 ID 0 into a 10x10 module pattern (white border + black border + 6x6 code)
+        let code = TAG36H11_CODES[0];
+        let cell = 6usize;
+        let tag_px = 10 * cell;
+        let h = 80usize;
+        let ox = 10usize;
+        let oy = 10usize;
+
+        let make_canvas = |w: usize| -> Vec<u8> {
+            let mut img = vec![240u8; w * h];
+            for my in 0..10 {
+                for mx in 0..10 {
+                    let is_white = if my == 0 || my == 9 || mx == 0 || mx == 9 {
+                        true
+                    } else if my == 1 || my == 8 || mx == 1 || mx == 8 {
+                        false
+                    } else {
+                        let bit_idx = (my - 2) * 6 + (mx - 2);
+                        ((code >> (35 - bit_idx)) & 1) != 0
+                    };
+                    let val = if is_white { 240u8 } else { 15u8 };
+                    for dy in 0..cell {
+                        for dx in 0..cell {
+                            img[(oy + my * cell + dy) * w + (ox + mx * cell + dx)] = val;
+                        }
+                    }
+                }
+            }
+            img
+        };
+
+        // w = 4096 hits exact CompactEdge::MAX_WIDTH; w = 4097 forces wide_edge_buckets path.
+        let img_compact = make_canvas(CompactEdge::MAX_WIDTH);
+        let img_wide = make_canvas(CompactEdge::MAX_WIDTH + 1);
+        let img_small = make_canvas(tag_px + 20);
+
+        let mut detector = AprilTag2Detector::new();
+        let det_wide = detector.detect_on_gray(&img_wide, CompactEdge::MAX_WIDTH + 1, h);
+        let det_compact = detector.detect_on_gray(&img_compact, CompactEdge::MAX_WIDTH, h);
+        let det_tiny = detector.detect_on_gray(&[128u8; 4], 2, 2);
+        let det_small = detector.detect_on_gray(&img_small, tag_px + 20, h);
+
+        assert_eq!(det_wide.len(), 1);
+        assert_eq!(det_wide[0].tag_id, 0);
+        assert!(det_tiny.is_empty());
+        assert_detections_bit_exact(&det_wide, &det_compact);
+        assert_detections_bit_exact(&det_wide, &det_small);
+        assert!(detector.scratch.row_aid_curr.iter().all(|&v| v == u32::MAX));
+        assert!(detector.scratch.row_aid_next.iter().all(|&v| v == u32::MAX));
+
+        // End-to-end mid-frame migration: force compact -> wide migration mid-tag
+        // (including edges whose aid_b crosses MAX_COMPACT_AID before the migrating row)
+        // and verify bit-exact parity against the pure compact path.
+        let small_w = tag_px + 20;
+        let mut mig_detector = AprilTag2Detector::new();
+        let det_migrated = mig_detector.detect_impl_inner::<64>(&img_small, small_w, h, small_w);
+        assert!(
+            mig_detector.scratch.active_pixels.len() > 65,
+            "test canvas must exceed forced compact limit to exercise mid-frame migration"
+        );
+        assert!(
+            mig_detector
+                .scratch
+                .edge_buckets
+                .iter()
+                .all(Vec::is_empty),
+            "compact buckets must be drained on migration"
+        );
+        assert!(
+            mig_detector
+                .scratch
+                .wide_edge_buckets
+                .iter()
+                .any(|b| !b.is_empty()),
+            "wide buckets must receive migrated and subsequent edges"
+        );
+        assert_detections_bit_exact(&det_small, &det_migrated);
+        #[cfg(feature = "parity-probe")]
+        {
+            let mut compact_probe_det = AprilTag2Detector::new();
+            let _ = compact_probe_det.detect_on_gray(&img_small, small_w, h);
+            let p_compact = compact_probe_det.last_stage_probe.as_ref();
+            let p_migrated = mig_detector.last_stage_probe.as_ref();
+            assert!(p_compact.is_some() && p_migrated.is_some());
+            if let (Some(pc), Some(pm)) = (p_compact, p_migrated) {
+                assert_eq!(pc.edge_count, pm.edge_count);
+                assert_eq!(pc.edge_hash, pm.edge_hash);
+                assert_eq!(pc.edge_bucket_counts, pm.edge_bucket_counts);
+                assert_eq!(pc.clusters_hash, pm.clusters_hash);
+            }
         }
     }
 }

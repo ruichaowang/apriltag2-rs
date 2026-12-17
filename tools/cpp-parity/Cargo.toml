@@ -1,0 +1,19 @@
+[package]
+name = "cpp-parity"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "LGPL-2.1-only"
+publish = false
+description = "Local white-box and black-box parity harness against the legacy AprilTags C++ implementation"
+
+[dependencies]
+apriltag2-rs = { path = "../..", features = ["parity-probe"] }
+image = "0.25"
+serde_json = "1"
+
+[workspace]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

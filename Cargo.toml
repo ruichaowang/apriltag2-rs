@@ -14,7 +14,16 @@ exclude = [
     "/target",
     "/.github",
     "/tests/test-images",
+    "/tools",
 ]
+
+[features]
+default = []
+parity-probe = []
+
+[workspace]
+members = ["."]
+exclude = ["tools/cpp-parity"]
 
 [dependencies]
 

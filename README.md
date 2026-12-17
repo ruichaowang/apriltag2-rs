@@ -80,5 +80,6 @@ cargo test
 
 - [Detector internals](docs/DETECTOR.md)
 - [Changelog](docs/CHANGELOG.md)
+- [C++ parity harness](tools/cpp-parity/README.md)
 - [Upstream provenance](docs/NOTICE.md)
 - [LGPL-2.1-only license](LICENSE)

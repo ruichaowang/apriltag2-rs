@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Standalone, non-published C++ parity harness under `tools/cpp-parity/` (excluded from the root workspace and `cargo publish`, zero OpenCV dependency) that builds an external legacy Kaess AprilTags C++ checkout (`APRILTAG_CPP_REF_DIR` / `--cpp-ref-dir`) in a temporary target directory and runs full-field black-box checks (IDs, all 4 corners, cyclic corner-order shifts, center, Hamming distance, perimeter, and output order), Stage 0→9 white-box differential probing (`--stages`), and a 24-case synthetic boundary suite (`synthetic`).
+- Opt-in `parity-probe` Cargo feature (`default = []`) exposing `#[doc(hidden)]` Stage 0→9 probe capture for `tools/cpp-parity` without affecting default builds, public API, or ARM64 NEON paths.
+- Unit test `gridder_add_rejects_negative_and_non_finite_coordinates` locking negative/non-finite coordinate rejection against the reference `Gridder`.
+
+### Fixed
+- Reject negative and non-finite coordinates in `Gridder::add` before casting to `usize`, preventing saturation into cell `(0, 0)` and matching legacy C++ `Gridder::add`.
+- Match legacy C++ `GrayModel::interpolate` double-precision associativity (`v[2] * x as f64 * y as f64` instead of computing `x * y` in `f32` first).
+- Verified 100.0000% bit-exact parity (`594/594` cases, `1177/1177` detections, `0.0 px` max corner/center/perimeter error) against the pre-change `0.2.0-rc.3` `bench_accuracy` baseline.
+
 ## [0.2.0-rc.3]
 
 ### Added

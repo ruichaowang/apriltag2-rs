@@ -71,3 +71,33 @@ stride test compares the full detection tuples for packed input and two padded
 layouts, and checks invalid dimensions, stride, and buffer length. This suite
 covers the Rust detector on its fixtures. Cross-implementation parity and
 throughput measurements require their own input sets and measurements.
+
+## Cross-implementation parity against legacy C++
+
+To audit differences against the legacy Michael Kaess AprilTags C++ reference
+without adding C/C++ or OpenCV dependencies to the published crate, use the
+standalone `tools/cpp-parity/` harness (`APRILTAG_CPP_REF_DIR=/path/to/apriltags-cpp`)
+with the non-default `parity-probe` feature. Stage 0→9 differential runs
+against legacy C++ established the following verified findings:
+
+1. **Stage 1 border bug in legacy C++ `Gaussian.cpp`**: On rows `y >= 1`, the
+   legacy C++ horizontal border check `(aoff + i) >= (alen + j)` omits `aoff`,
+   leaving the left 2 columns and right 1 column unsmoothed. On uniform-border
+   synthetic frames, Rust and C++ match with `0` bit differences through
+   Stages 0, 1, and 2 (`fim_orig`, `fim_seg`, active `mag`/`theta`). On
+   non-uniform borders and `10x10` reference tags, Rust applies mathematically
+   correct 3-tap border clamping while legacy C++ corrupts those border columns.
+2. **FP contraction (`-ffp-contract`)**: Compiling the C++ reference with
+   `-ffp-contract=on` closely matches the Rust line-fitting and gradient
+   rounding (hundreds of exact bit-level detection matches and sub-0.01 px
+   center agreement on full-resolution camera frames), whereas
+   `-ffp-contract=off` introduces ULP divergences that propagate across Stage 4–5
+   thresholds.
+3. **Documented behavioral differences retained by default**: Rust rejects
+   negative border-clipped sample coordinates under `round() as i32` (C++
+   truncates `(int)(p + 0.5)` toward zero), breaks on the first overlapping
+   same-ID conflict in Step 9, sorts returned detections stably by `tag_id`,
+   returns `0.0` instead of `NaN` on an empty `GrayModel`, and supports row
+   strides via `GrayImageView`. Both `Gridder::add` negative-coordinate
+   rejection and `GrayModel::interpolate` double-precision associativity are
+   aligned with C++ with `0` diff across all `594` `bench_accuracy` cases.

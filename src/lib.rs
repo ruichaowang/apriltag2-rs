@@ -1693,6 +1693,12 @@ impl Gridder {
     }
 
     fn add(&mut self, x: f32, y: f32, seg_idx: usize) {
+        // Match C++ Gridder::add (ix >= 0 && iy >= 0): reject negative and
+        // non-finite coordinates before the float-to-usize cast, which would
+        // otherwise saturate them into cell (0, 0).
+        if x < 0.0 || y < 0.0 || !x.is_finite() || !y.is_finite() {
+            return;
+        }
         let cx = (x / self.cell_size) as usize;
         let cy = (y / self.cell_size) as usize;
         if cx >= self.n_cells_x || cy >= self.n_cells_y {
@@ -2090,8 +2096,9 @@ impl GrayModel {
         if self.dirty {
             self.compute();
         }
-        // Match C++: v[0]*x + v[1]*y + v[2]*x*y + v[3] (x*y as float product first)
-        (self.v[0] * x as f64 + self.v[1] * y as f64 + self.v[2] * (x * y) as f64 + self.v[3])
+        // Match C++: v[0]*x + v[1]*y + v[2]*x*y + v[3], where v is double and
+        // x,y promote to double before the x*y product.
+        (self.v[0] * x as f64 + self.v[1] * y as f64 + self.v[2] * x as f64 * y as f64 + self.v[3])
             as f32
     }
 
@@ -3018,6 +3025,223 @@ fn push_decoded_detection(
     });
 }
 
+#[cfg(feature = "parity-probe")]
+const PARITY_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+#[cfg(feature = "parity-probe")]
+const PARITY_FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[cfg(feature = "parity-probe")]
+#[inline]
+fn parity_hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PARITY_FNV_PRIME);
+    }
+    hash
+}
+
+#[cfg(feature = "parity-probe")]
+#[inline]
+fn parity_hash_u32(hash: u64, value: u32) -> u64 {
+    parity_hash_bytes(hash, &value.to_le_bytes())
+}
+
+#[cfg(feature = "parity-probe")]
+#[inline]
+fn parity_hash_f32(hash: u64, value: f32) -> u64 {
+    parity_hash_bytes(hash, &value.to_bits().to_le_bytes())
+}
+
+/// 白盒探针记录的线段字段。
+#[cfg(feature = "parity-probe")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeSegment {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub theta: f32,
+    pub length: f32,
+}
+
+/// 白盒探针记录的 Quad 字段。
+#[cfg(feature = "parity-probe")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeQuad {
+    pub points: [(f32, f32); 4],
+    pub perimeter: f32,
+}
+
+/// 白盒探针记录的 Step 8 解码前候选。
+#[cfg(feature = "parity-probe")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeCandidate {
+    pub bad: bool,
+    pub tag_code: u64,
+}
+
+/// Stage 0→9 白盒探针结果（仅 `parity-probe` feature 可用）。
+#[cfg(feature = "parity-probe")]
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct StageProbe {
+    pub width: usize,
+    pub height: usize,
+    pub fim_orig: Vec<f32>,
+    pub fim_seg: Vec<f32>,
+    pub active_indices: Vec<u32>,
+    pub active_mag: Vec<f32>,
+    pub active_theta: Vec<f32>,
+    pub edge_count: usize,
+    pub edge_bucket_counts: Vec<usize>,
+    pub edge_hash: u64,
+    pub active_clusters: usize,
+    pub cluster_points: usize,
+    pub clusters_hash: u64,
+    pub segments: Vec<ProbeSegment>,
+    pub child_links: usize,
+    pub child_pairs_hash: u64,
+    pub quads: Vec<ProbeQuad>,
+    pub stage8_candidates: Vec<ProbeCandidate>,
+    pub stage8_accepted: Vec<TagDetection>,
+    pub detections_pre_sort: Vec<TagDetection>,
+    pub detections: Vec<TagDetection>,
+}
+
+#[cfg(feature = "parity-probe")]
+impl StageProbe {
+    fn new(width: usize, height: usize, fim_orig: &FloatImage) -> Self {
+        Self {
+            width,
+            height,
+            fim_orig: fim_orig.data.clone(),
+            ..Self::default()
+        }
+    }
+
+    fn capture_stage1(&mut self, fim_seg: &FloatImage) {
+        self.fim_seg = fim_seg.data.clone();
+    }
+
+    fn capture_stage2(&mut self, fim_mag: &FloatImage, fim_theta: &FloatImage) {
+        let w = fim_mag.width;
+        let h = fim_mag.height;
+        for y in 0..h.saturating_sub(1) {
+            for x in 0..w.saturating_sub(1) {
+                let idx = y * w + x;
+                let mag = fim_mag.data[idx];
+                if mag < Edge::MIN_MAG {
+                    continue;
+                }
+                self.active_indices.push(idx as u32);
+                self.active_mag.push(mag);
+                self.active_theta.push(fim_theta.data[idx]);
+            }
+        }
+    }
+
+    fn capture_stage3(&mut self, buckets: &[Vec<Edge>; Edge::WEIGHT_SCALE + 1]) {
+        let mut hash = PARITY_FNV_OFFSET;
+        let mut count = 0usize;
+        self.edge_bucket_counts.clear();
+        self.edge_bucket_counts.reserve(buckets.len());
+        for (cost, bucket) in buckets.iter().enumerate() {
+            self.edge_bucket_counts.push(bucket.len());
+            count += bucket.len();
+            for edge in bucket {
+                hash = parity_hash_u32(hash, cost as u32);
+                hash = parity_hash_u32(hash, edge.pixel_idx_a);
+                hash = parity_hash_u32(hash, edge.pixel_idx_b);
+            }
+        }
+        self.edge_count = count;
+        self.edge_hash = hash;
+    }
+
+    fn capture_stage4(&mut self, clusters: &Clusters) {
+        self.active_clusters = clusters.ranges.len();
+        self.cluster_points = 0;
+        let mut hash = PARITY_FNV_OFFSET;
+        for (root, range) in &clusters.ranges {
+            hash = parity_hash_u32(hash, *root);
+            let count = range.end - range.start;
+            self.cluster_points += count;
+            hash = parity_hash_u32(hash, count as u32);
+            for point in &clusters.points[range.clone()] {
+                hash = parity_hash_f32(hash, point.x);
+                hash = parity_hash_f32(hash, point.y);
+                hash = parity_hash_f32(hash, point.w);
+            }
+        }
+        self.clusters_hash = hash;
+    }
+
+    fn capture_stage5(&mut self, segments: &[Segment]) {
+        self.segments = segments
+            .iter()
+            .map(|s| ProbeSegment {
+                x0: s.x0,
+                y0: s.y0,
+                x1: s.x1,
+                y1: s.y1,
+                theta: s.theta,
+                length: s.length,
+            })
+            .collect();
+    }
+
+    fn capture_stage6(&mut self, segments: &[Segment]) {
+        let mut hash = PARITY_FNV_OFFSET;
+        let mut links = 0usize;
+        for (parent, segment) in segments.iter().enumerate() {
+            for &child in &segment.children {
+                links += 1;
+                hash = parity_hash_u32(hash, parent as u32);
+                hash = parity_hash_u32(hash, child as u32);
+            }
+        }
+        self.child_links = links;
+        self.child_pairs_hash = hash;
+    }
+
+    fn capture_stage7(&mut self, quads: &[Quad]) {
+        self.quads = quads
+            .iter()
+            .map(|q| ProbeQuad {
+                points: q.quad_points,
+                perimeter: q.observed_perimeter,
+            })
+            .collect();
+    }
+
+    fn capture_stage8_accepted(&mut self, detections: &[TagDetection]) {
+        self.stage8_accepted = detections.to_vec();
+    }
+
+    fn capture_stage9_pre_sort(&mut self, detections: &[TagDetection]) {
+        self.detections_pre_sort = detections.to_vec();
+    }
+
+    fn capture_stage9(&mut self, detections: &[TagDetection]) {
+        self.detections = detections.to_vec();
+    }
+}
+
+/// 运行检测并返回 Stage 0→9 白盒探针摘要（仅 `parity-probe` feature 可用）。
+#[cfg(feature = "parity-probe")]
+#[doc(hidden)]
+pub fn detect_with_stage_probe(
+    detector: &mut AprilTag2Detector,
+    image: GrayImageView<'_>,
+) -> Result<(Vec<TagDetection>, StageProbe), DetectionError> {
+    let detections = detector.detect(image)?;
+    let probe = detector.last_stage_probe.take().unwrap_or_default();
+    Ok((detections, probe))
+}
+
 /// AprilTag2 检测器主结构体
 ///
 /// 封装了 Tag36h11 家族定义和完整的检测流程。
@@ -3026,6 +3250,8 @@ pub struct AprilTag2Detector {
     scratch: DetectorScratch,
     reread_near_miss: bool,
     last_reread_stats: RereadStats,
+    #[cfg(feature = "parity-probe")]
+    last_stage_probe: Option<StageProbe>,
 }
 
 impl Default for AprilTag2Detector {
@@ -3042,6 +3268,8 @@ impl AprilTag2Detector {
             scratch: DetectorScratch::new(),
             reread_near_miss: false,
             last_reread_stats: RereadStats::default(),
+            #[cfg(feature = "parity-probe")]
+            last_stage_probe: None,
         }
     }
 
@@ -3154,6 +3382,8 @@ impl AprilTag2Detector {
         scratch
             .fim_orig
             .load_from_u8(gray_data, width, height, stride);
+        #[cfg(feature = "parity-probe")]
+        let mut stage_probe = StageProbe::new(width, height, &scratch.fim_orig);
         let optical_center = (width as f32 / 2.0, height as f32 / 2.0);
 
         // Step 2: Gaussian smoothing for segmentation (segSigma=0.8, 3-tap separable)
@@ -3164,6 +3394,8 @@ impl AprilTag2Detector {
             SEG_GAUSSIAN_KERNEL_3,
             &mut scratch.gauss_rows,
         );
+        #[cfg(feature = "parity-probe")]
+        stage_probe.capture_stage1(&scratch.fim_seg);
 
         // Step 3: Compute gradient (theta + magnitude) from segmentation image
         let w = scratch.fim_seg.width();
@@ -3173,6 +3405,8 @@ impl AprilTag2Detector {
             &mut scratch.fim_mag,
             &mut scratch.fim_theta,
         );
+        #[cfg(feature = "parity-probe")]
+        stage_probe.capture_stage2(&scratch.fim_mag, &scratch.fim_theta);
 
         // Step 4: Union-Find edge extraction
         for y in 0..h.saturating_sub(1) {
@@ -3209,6 +3443,8 @@ impl AprilTag2Detector {
                 &mut scratch.mmax,
             );
         }
+        #[cfg(feature = "parity-probe")]
+        stage_probe.capture_stage3(&scratch.edge_buckets);
 
         // Step 5: Collect cluster statistics
         let min_seg_size = 4u32; // matches C++ Segment::minimumSegmentSize = 4
@@ -3244,6 +3480,8 @@ impl AprilTag2Detector {
             .clusters
             .ranges
             .sort_unstable_by_key(|(root, _)| *root);
+        #[cfg(feature = "parity-probe")]
+        stage_probe.capture_stage4(&scratch.clusters);
         for (_, range) in &scratch.clusters.ranges {
             let points = &scratch.clusters.points[range.clone()];
             let (p0, p1) = lsq_fit_xyw(points);
@@ -3281,6 +3519,9 @@ impl AprilTag2Detector {
 
             scratch.segments.push(seg);
         }
+
+        #[cfg(feature = "parity-probe")]
+        stage_probe.capture_stage5(&scratch.segments);
 
         // Step 7: Chain segments via Gridder, search for 4-segment loops
         let grid_size = 10;
@@ -3326,6 +3567,8 @@ impl AprilTag2Detector {
         for &(pi, ci) in &scratch.child_additions {
             scratch.segments[pi].children.push(ci);
         }
+        #[cfg(feature = "parity-probe")]
+        stage_probe.capture_stage6(&scratch.segments);
 
         // Search for 4-segment loops
         let mut stats = QuadSearchStats {
@@ -3347,6 +3590,8 @@ impl AprilTag2Detector {
                 &mut stats,
             );
         }
+        #[cfg(feature = "parity-probe")]
+        stage_probe.capture_stage7(&scratch.quads);
 
         // Step 8: Decode quads
         let dd = 2 * family.black_border + family.dimension;
@@ -3409,6 +3654,9 @@ impl AprilTag2Detector {
                 }
             }
 
+            #[cfg(feature = "parity-probe")]
+            stage_probe.stage8_candidates.push(ProbeCandidate { bad, tag_code });
+
             if bad {
                 continue;
             }
@@ -3439,6 +3687,9 @@ impl AprilTag2Detector {
                 push_decoded_detection(quad, tag_id, ham_dist, rotation, &mut scratch.detections);
             }
         }
+
+        #[cfg(feature = "parity-probe")]
+        stage_probe.capture_stage8_accepted(&scratch.detections);
 
         // Step 9: Remove overlapping duplicate detections — matches C++ TagDetector step 9.
         // Overlap: same ID AND center distance < average quad "radius" (perimeter/8).
@@ -3479,11 +3730,18 @@ impl AprilTag2Detector {
             }
         }
 
+        #[cfg(feature = "parity-probe")]
+        stage_probe.capture_stage9_pre_sort(&scratch.final_detections);
         scratch.final_detections.sort_by_key(|d| d.tag_id);
         self.last_reread_stats = RereadStats {
             candidates: reread_candidates,
             recovered: reread_recovered,
         };
+        #[cfg(feature = "parity-probe")]
+        {
+            stage_probe.capture_stage9(&scratch.final_detections);
+            self.last_stage_probe = Some(stage_probe);
+        }
         scratch.final_detections.clone()
     }
 }
@@ -3694,6 +3952,9 @@ mod tests {
         }
 
         fn add(&mut self, x: f32, y: f32, seg_idx: usize) {
+            if x < 0.0 || y < 0.0 || !x.is_finite() || !y.is_finite() {
+                return;
+            }
             let cx = (x / self.cell_size) as usize;
             let cy = (y / self.cell_size) as usize;
             if cx >= self.n_cells_x || cy >= self.n_cells_y {
@@ -3743,6 +4004,35 @@ mod tests {
                 "gridder mismatch for query ({x}, {y}, {radius})"
             );
         }
+    }
+
+    #[test]
+    fn gridder_add_rejects_negative_and_non_finite_coordinates() {
+        let mut gridder = Gridder::new();
+        let mut reference = ReferenceGridder::new();
+        gridder.reset(100, 100, 10, 8);
+        reference.reset(100, 100, 10);
+        let rejected = [
+            (-5.0f32, 5.0f32),
+            (5.0, -5.0),
+            (-0.001, 5.0),
+            (f32::NAN, 5.0),
+            (5.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 5.0),
+        ];
+        for (idx, &(x, y)) in rejected.iter().enumerate() {
+            gridder.add(x, y, idx);
+            reference.add(x, y, idx);
+        }
+        gridder.add(5.0, 5.0, 7);
+        reference.add(5.0, 5.0, 7);
+        // Negative coordinates must not saturate into cell (0, 0).
+        assert_eq!(gridder_find(&gridder, 50.0, 50.0, 1000.0), vec![7]);
+        assert_gridder_matches_reference(
+            &gridder,
+            &reference,
+            &[(50.0, 50.0, 1000.0), (5.0, 5.0, 1.0)],
+        );
     }
 
     #[test]
